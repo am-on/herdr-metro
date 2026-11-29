@@ -1,5 +1,5 @@
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, Scrollbar } from "gpui-base";
 import { closeOverlay, exec, panes, props, run, spaces, theme } from "herdr";
 
 export default class Cleanup extends View {
@@ -133,9 +133,12 @@ export default class Cleanup extends View {
         .child(div().text_size(13).text_color(t.muted).child(this.phase === "checking" ? "Checking worktrees…" :
           this.phase === "removing" ? "Removing worktrees…" : this.phase === "done" ? "Cleanup complete" :
           "Removal closes the selected worktrees’ open spaces and terminals. Local branches are kept."))
-        .child(v_flex().id("cleanup-items").min_h(0).overflow_y_scroll().gap(6)
-          .children(this.items.map((i) => v_flex().gap(2).child(div().text_size(14).child(i.label))
-            .child(div().text_size(12).text_color(t.muted).child(this.description(i))))))
+        // The list scrolls beside an always-visible 10px bar on its right edge, as the sidebar's lists do.
+        .child(v_flex().relative().min_h(0)
+          .child(v_flex().id("cleanup-items").min_h(0).pr(15).overflow_y_scroll().gap(6)
+            .children(this.items.map((i) => v_flex().gap(2).child(div().text_size(14).child(i.label))
+              .child(div().text_size(12).text_color(t.muted).child(this.description(i))))))
+          .child(div().absolute().top(0).bottom(0).right(0).w(10).child(Scrollbar.vertical("cleanup-items").size_full().mode("always"))))
         .child(h_flex().mt(6).flex_none().items_center().justify_end().gap(8)
           .when(this.phase !== "removing", (el) => el.child(this.phase === "done"
             ? this.keyButton(t, "done", "Done", "↵", () => this.close(), t.solid, t.solid_foreground)
