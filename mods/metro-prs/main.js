@@ -93,6 +93,8 @@ const DARK = {
 };
 const palette = () => (settings().dark ? DARK : LIGHT);
 const FAILED = ["FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"];
+// Check states that don't change by themselves.
+const SETTLED = ["SUCCESS", "SKIPPED", "NEUTRAL", ...FAILED];
 
 export default class Prs extends View {
   init(_props, cx) {
@@ -351,15 +353,16 @@ export default class Prs extends View {
   keepDetails() {
     const listed = new Set([...this.all(), ...(this.issueList ?? [])].map((x) => x.url));
     keep("details", Object.fromEntries([...this.details].filter(([u, d]) => listed.has(u) && d.events)
-      .map(([u, { at, events, checks }]) => [u, { at, events, checks }])));
+      .map(([u, { at, ci, events, checks }]) => [u, { at, ci, events, checks }])));
   }
 
   issuesIfStale(cx) {
     if (Date.now() - this.issuesAt > ISSUES_EVERY) this.refreshIssues(cx);
   }
 
-  // Refresh: both lists, now.
+  // Refresh: both lists, now, and the shown pull request's conversation and checks with them.
   refresh(cx) {
+    this.forceDetail = true;
     this.refreshIssues(cx);
     this.refreshPrs(cx);
   }
@@ -387,7 +390,8 @@ export default class Prs extends View {
           mine: this.data.mine.map((pr) => ({ url: pr.url, number: pr.number, title: pr.title, updates: updates(pr) })) });
         const sel = this.all().find((pr) => pr.url === this.sel) ?? this.visible()[0];
         this.sel = sel?.url ?? null;
-        if (sel) this.loadDetail(sel, cx);
+        if (sel) this.loadDetail(sel, cx, this.forceDetail);
+        this.forceDetail = false;
         // The issues may have come first, before the checkouts their branches are looked up in.
         for (const i of this.issueList ?? []) this.loadBranches(i, cx);
         this.loadAvatars(this.all().flatMap((pr) => [pr.author, ...pr.reviewers.map((r) => r.login), ...pr.requested]), cx);
@@ -407,15 +411,17 @@ export default class Prs extends View {
     });
   }
 
-  // The conversation and checks of a pull request, or an issue's comments, read when it's selected and again once it has changed.
-  loadDetail(pr, cx) {
+  // The conversation and checks of a pull request, or an issue's comments, read when it's selected and again once it has
+  // changed, its overall check state has moved, or while one of its checks runs, as a finished check leaves `updatedAt`.
+  loadDetail(pr, cx, force = false) {
     const d = this.details.get(pr.url);
-    if (d && (d.loading || (d.at === pr.updatedAt && !d.error))) return;
+    const settled = !d?.checks?.some((c) => !SETTLED.includes(c.state)) && (d?.ci ?? null) === (pr.ci ?? null);
+    if (d && (d.loading || (!force && d.at === pr.updatedAt && !d.error && settled))) return;
     this.details.set(pr.url, { ...d, at: pr.updatedAt, loading: true, error: "" });
     cx.spawn(async (cx) => {
       try {
         const got = await (pr.kind === "issue" ? issueConversation(pr) : conversation(pr));
-        this.details.set(pr.url, { at: pr.updatedAt, loading: false, error: "", ...got });
+        this.details.set(pr.url, { at: pr.updatedAt, ci: pr.ci ?? null, loading: false, error: "", ...got });
         this.keepDetails();
         this.loadAvatars(got.events.map((e) => e.login), cx);
       } catch (e) {
