@@ -23,6 +23,11 @@ const tilde = (path, userHome) => {
   return p.startsWith(h) ? `~${p.slice(h.length)}` : path;
 };
 const slug = (branch) => branch.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+// A free folder at `base`: itself, else -2, -3 and on when another branch's checkout holds it.
+async function freeFolder(base, on) {
+  const taken = async (path) => { try { return (await exec("test", ["-e", path], { on })).code === 0; } catch { return false; } };
+  for (let n = 1; ; n++) if (!(await taken(n === 1 ? base : `${base}-${n}`))) return n === 1 ? base : `${base}-${n}`;
+}
 const ago = (s) => {
   const d = Date.now() / 1000 - s;
   return d < 3600 ? `${Math.max(1, Math.round(d / 60))}m` : d < 86400 ? `${Math.round(d / 3600)}h` : d < 86400 * 60 ? `${Math.round(d / 86400)}d` : `${Math.round(d / 86400 / 30)}mo`;
@@ -293,7 +298,9 @@ export default class Worktree extends View {
   async create() {
     const branch = this.text.trim();
     if (!branch) return "Type a branch name.";
-    const path = `${ROOT(this.userHome)}/${this.repo.name}/${slug(branch)}`;
+    // Records of checkouts whose folder is gone are dropped first, so their names are free again.
+    await git(this.repo.main, ["worktree", "prune"], this.on);
+    const path = await freeFolder(`${ROOT(this.userHome)}/${this.repo.name}/${slug(branch)}`, this.on);
     const has = async (ref) => (await git(this.repo.main, ["show-ref", "--verify", "--quiet", ref], this.on)).ok;
     // A pull request from a fork is GitHub's pull/<n>/head, kept here as pr/<n>.
     if (this.pr && !(await has(`refs/heads/${branch}`))) {
@@ -308,7 +315,7 @@ export default class Worktree extends View {
       : remote ? ["worktree", "add", "--track", "-b", branch, path, `origin/${branch}`]
       : ["worktree", "add", "-b", branch, path, "HEAD"];
     const r = await git(this.repo.top, add, this.on);
-    if (!r.ok) return r.err || "git worktree add failed.";
+    if (!r.ok) return `Couldn't make a folder for ${branch}: ${String(r.err || "git gave no reason").split("\n")[0].replace(/^(fatal|error): /i, "")}.`;
     const p = props();
     // Leave spaces unnamed so they follow the checkout folder and nest under the repo.
     run("space.new", { folder: path, machine: this.on, tab: p.tab, argv: p.argv });

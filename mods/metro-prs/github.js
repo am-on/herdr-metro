@@ -228,6 +228,18 @@ export const exists = async (path) => (await exec("test", ["-e", path])).code ==
 // Checkouts go to ~/.herdr/worktrees/<repo>/<branch, slashes as dashes>, as metro-worktree makes them.
 const slug = (branch) => branch.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
 
+// The folder a new checkout of `branch` goes to: its usual one, else -2, -3 and on when another branch's checkout holds it.
+// Records of checkouts whose folder is gone are dropped first, so their names are free again.
+async function folderFor(main, branch) {
+  await git(main, ["worktree", "prune"]);
+  const base = `${home()}/.herdr/worktrees/${main.split("/").pop()}/${slug(branch)}`;
+  for (let n = 1; ; n++) if (!(await exists(n === 1 ? base : `${base}-${n}`))) return n === 1 ? base : `${base}-${n}`;
+}
+
+// A failed `git worktree add`, in words for the person.
+const addFailed = (branch, err) =>
+  new Error(`Couldn't make a folder for ${branch}: ${String(err || "git gave no reason").split("\n")[0].replace(/^(fatal|error): /i, "")}. Try again, or open the repo in a terminal and run git worktree list.`);
+
 // Commits of `ref` that were never on a remote. Everything `tracked` has pointed at counts as on one, as a force-push
 // leaves what it replaced on no remote branch: its reflog, and the value before the log's first entry, `@{<entries>}`.
 async function own(cwd, ref, tracked) {
@@ -268,7 +280,7 @@ export async function checkout(main, pr) {
   const fetched = await git(main, [...overHttps(null), "fetch", "--quiet", "--no-tags", "origin", fork ? source : `+${source}:${tracked}`]);
   const list = await git(main, ["worktree", "list", "--porcelain"]);
   const found = list.out.split(/\n\n+/).map((b) => b.split("\n"))
-    .find((lines) => lines.includes(`branch refs/heads/${branch}`))?.find((l) => l.startsWith("worktree "))?.slice(9);
+    .find((lines) => lines.includes(`branch refs/heads/${branch}`) && !lines.some((l) => l.startsWith("prunable")))?.find((l) => l.startsWith("worktree "))?.slice(9);
   const local = found || (await git(main, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`])).ok;
   if (!local && !fetched.ok) throw new Error(`Couldn't fetch ${fork ? `#${pr.number}` : branch} from origin: ${fetched.err}`);
   const tip = fetched.ok ? (await git(main, ["rev-parse", "FETCH_HEAD"])).out : null;
@@ -276,9 +288,9 @@ export async function checkout(main, pr) {
     : tip ? await update(main, branch, tip, tracked, found)
     : stale("Origin couldn't be reached.", "This may not be the latest push. Check your connection");
   if (found) return { path: found, warning };
-  const path = `${home()}/.herdr/worktrees/${main.split("/").pop()}/${slug(branch)}`;
+  const path = await folderFor(main, branch);
   const add = await git(main, ["worktree", "add", "--quiet", ...(local ? [path, branch] : fork ? ["-b", branch, path, tip] : ["--track", "-b", branch, path, `origin/${branch}`])]);
-  if (!add.ok) throw new Error(add.err || "git worktree add failed.");
+  if (!add.ok) throw addFailed(branch, add.err);
   return { path, warning };
 }
 
@@ -391,16 +403,16 @@ async function defaultBranch(main) {
   return head.ok ? head.out.replace(/^origin\//, "") : null;
 }
 
-// The folder where `branch` is checked out, made a worktree of `main` when it isn't yet: the branch here, else the one
+// The folder where `branch` is checked out (a checkout whose folder is gone doesn't count), made a worktree of `main` when it isn't yet: the branch here, else the one
 // on origin tracked, else a new branch off origin's latest default branch, not tracking it: { path }.
 export async function start(main, branch) {
   const list = await git(main, ["worktree", "list", "--porcelain"]);
   const found = list.out.split(/\n\n+/).map((b) => b.split("\n"))
-    .find((lines) => lines.includes(`branch refs/heads/${branch}`))?.find((l) => l.startsWith("worktree "))?.slice(9);
+    .find((lines) => lines.includes(`branch refs/heads/${branch}`) && !lines.some((l) => l.startsWith("prunable")))?.find((l) => l.startsWith("worktree "))?.slice(9);
   if (found) return { path: found };
-  const path = `${home()}/.herdr/worktrees/${main.split("/").pop()}/${slug(branch)}`;
   const check = await git(main, ["check-ref-format", "--branch", branch]);
   if (!check.ok) throw new Error(`${branch} can't be a branch name. Change it, then try again.`);
+  const path = await folderFor(main, branch);
   let add;
   if ((await git(main, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`])).ok) add = [path, branch];
   else if ((await git(main, [...overHttps(null), "fetch", "--quiet", "--no-tags", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`])).ok)
@@ -413,6 +425,6 @@ export async function start(main, branch) {
     add = ["--no-track", "-b", branch, path, `origin/${base}`];
   }
   const r = await git(main, ["worktree", "add", "--quiet", ...add]);
-  if (!r.ok) throw new Error(r.err || "git worktree add failed.");
+  if (!r.ok) throw addFailed(branch, r.err);
   return { path };
 }
