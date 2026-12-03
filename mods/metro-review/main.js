@@ -1,6 +1,6 @@
 // A full-tab diff review: uncommitted changes, the last commit or the whole branch, comments on lines, sent to an agent.
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, TextareaState, Textarea, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
+import { v_flex, h_flex, TextareaState, Textarea, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle, ScrollHandle } from "gpui-base";
 import { namer } from "./name.js";
 import { spaces, panes, agents, focused, props, shared, setShared, nextCommand, knownAgents, run, exec, hc, readTextFile, watchFolder, theme, settings, notify, openOverlay, closeOverlay } from "herdr";
 import { untrackedLines } from "./untracked.js";
@@ -11,15 +11,31 @@ const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.a
 const MAX_LINES = 2000;
 // A line longer than this is drawn as plain text: a box per word, as colored lines take, would be too many to draw in time.
 const LONG_LINE = 1000;
-// The boxes a diff draws at once: a render past about 7,000 is cut off, so a longer diff shows a page of this many at a time.
-const PAGE = 3000;
+// The boxes a diff draws at once: a render past about 6,000 is cut off, so a longer diff shows a page of this many at a time, two-thirds of that.
+const PAGE = 4000;
 // A posted comment's card, in boxes.
 const COMMENT_COST = 30;
-// A diff line's boxes: its row, gutter, numbers and sign, then a box per word and per colored piece.
-function rowCost(row) {
-  if (!row.side) return 4;
-  if (row.text.length > LONG_LINE) return 8;
-  return row.cost ??= 8 + (row.text.match(/\S+/g)?.length ?? 0) + (row.tokens?.length ?? 0);
+// The lines of the page before that the next page of a long diff shows again, so the cut between them can be read across.
+const OVERLAP = 20;
+// What a diff line costs to draw, in boxes: LINE_COST for the line itself, then a box per color run when it fits on one row,
+// else per word and colored piece.
+const LINE_COST = 5;
+function rowCost(row, cols) {
+  if (!row.side) return LINE_COST / 2;
+  if (row.text.length > LONG_LINE) return LINE_COST;
+  row.runs ??= runCount(row);
+  row.words ??= (row.text.match(/\S+/g)?.length ?? 0) + (row.tokens?.length ?? 0);
+  return LINE_COST + (fits(row.text, cols) ? row.runs : row.words);
+}
+// The colored tokens and the uncolored text between them.
+function runCount(row) {
+  let n = 0, at = 0;
+  for (const [a, b] of row.tokens ?? []) { if (/\S/.test(row.text.slice(at, a))) n++; n++; at = b; }
+  return n + (/\S/.test(row.text.slice(at)) ? 1 : 0);
+}
+// Whether a line fits on one row of `cols` characters of the code font, a tab counted as eight.
+function fits(text, cols) {
+  return cols > 0 && text.length + (text.match(/\t/g)?.length ?? 0) * 7 <= cols;
 }
 const ROW = 20;
 const MODES = [{ id: "uncommitted", label: "Uncommitted" }, { id: "last", label: "Last commit" }, { id: "branch", label: "Branch" }];
@@ -807,9 +823,10 @@ export default class Review extends View {
       const at = rows[j.i]?.side && rows[j.i].text === j.text ? j.i : rows.findIndex((r) => r.side && r.text === j.text);
       if (at >= 0) { start = at; for (let k = 0; k < CONTEXT && start > 0 && rows[start - 1].side; k++) start--; }
     }
-    if (this.page?.path === this.open) start = Math.min(this.page.i, rows.length);
+    const page = this.page?.path === this.open ? this.page : null;
+    if (page) start = Math.min(page.i, rows.length);
     // A long diff shows a page at a time; the lines before and after it fold into a row each, and the page holds the comment being written.
-    const cost = (i) => rowCost(rows[i]) + (under.get(i)?.length ?? 0) * COMMENT_COST;
+    const cost = (i) => rowCost(rows[i], this.cols()) + (under.get(i)?.length ?? 0) * COMMENT_COST;
     const pageEnd = (from) => {
       let spent = 0, i = from;
       for (; i < rows.length; i++) if (visible(i)) { if (spent && spent + cost(i) > PAGE) break; spent += cost(i); }
@@ -820,14 +837,21 @@ export default class Review extends View {
       for (let i = to - 1; i >= 0; i--) if (visible(i)) { if (spent && spent + cost(i) > budget) break; spent += cost(i); from = i; }
       return from;
     };
-    let end = pageEnd(start);
+    let end = page?.to != null ? Math.min(Math.max(page.to, start + 1), rows.length) : pageEnd(start);
     if (editorAt >= 0 && (editorAt < start || editorAt >= end)) { start = pageStart(editorAt + 1, PAGE / 2); end = pageEnd(start); }
     const lines = (from, to) => { let n = 0; for (let i = from; i < to; i++) if (visible(i) && rows[i].side) n++; return n; };
     const out = [];
     for (let i = start; i < end; i++) if (visible(i)) { out.push({ type: "row", row: rows[i], i }); out.push(...(under.get(i) ?? [])); }
-    const before = pageStart(start, PAGE), after = pageEnd(end);
-    const above = { type: "fold", up: true, i: before, n: lines(before, start), left: lines(0, start) };
-    const below = { type: "fold", up: false, i: end, n: lines(end, after), left: lines(end, rows.length) };
+    // The pages either side overlap this one by OVERLAP lines.
+    const step = (from, by) => {
+      let i = from;
+      for (let n = 0; n < OVERLAP && (by < 0 ? i > 0 : i < rows.length);) { if (by < 0) i--; if (visible(i) && rows[i].side) n++; if (by > 0) i++; }
+      return i;
+    };
+    const upTo = Math.min(step(start, 1), end), upFrom = pageStart(upTo, PAGE);
+    const downFrom = Math.min(Math.max(step(end, -1), start + 1), rows.length), downTo = pageEnd(downFrom);
+    const above = { type: "fold", up: true, i: upFrom, to: upTo, n: lines(upFrom, start), left: lines(0, start) };
+    const below = { type: "fold", up: false, i: downFrom, n: lines(end, downTo), left: lines(end, rows.length) };
     // Comments whose lines are gone from the diff now (the code changed) stay visible at the top.
     return [...lost, ...(above.left ? [above] : []), ...out, ...(below.left ? [below] : [])];
   }
@@ -847,7 +871,8 @@ export default class Review extends View {
     return shown;
   }
 
-  // The lines before or after the page on screen, folded; a click shows the page next to it, from its top.
+  // The lines before or after the page on screen, folded; a click shows the page next to it, which keeps OVERLAP lines of this one
+  // where they meet: going down it opens at its top, going up at its bottom.
   foldRow(it, t) {
     const of = it.left > it.n ? ` of ${it.left.toLocaleString()}` : "";
     const what = it.up ? `Show ${it.n.toLocaleString()}${of} line${it.left === 1 ? "" : "s"} above` : `Show ${it.n.toLocaleString()}${of} more line${it.left === 1 ? "" : "s"}`;
@@ -855,9 +880,30 @@ export default class Review extends View {
       .when(it.up, (e) => e.border_b(1)).when(!it.up, (e) => e.border_t(1)).border_color(t.border)
       .cursor_pointer().text_color(t.muted).font_family(settings().ui_font ?? "Geist").text_size(12)
       .hover((s) => s.text_color(t.foreground))
-      .on_click((_e, cx) => { this.jump = null; this.page = { path: this.open, i: it.i }; this.jumps = (this.jumps ?? 0) + 1; cx.notify(); })
+      .on_click((_e, cx) => this.showPage(it, cx))
       .child(svg(`mods/metro-chrome/icons/chevron-${it.up ? "up" : "down"}.svg`).size(13))
       .child(what);
+  }
+
+  showPage(fold, cx) {
+    this.jump = null; this.page = { path: this.open, i: fold.i, to: fold.up ? fold.to : null }; this.jumps = (this.jumps ?? 0) + 1;
+    this.diffScroll?.handle.release(); this.diffScroll = null;
+    if (fold.up) { this.diffScroll = { jumps: this.jumps, handle: ScrollHandle.new() }; this.diffScroll.handle.scroll_to_item(this.items().length - 1); }
+    cx.notify();
+  }
+
+  // Both line numbers in one box of the gutter's color: the new one at its right edge, the old one a column of NUM before it,
+  // set apart by the code font's no-break spaces.
+  gutter(row, c, t) {
+    const num = (n) => (n === null || n === undefined ? "" : String(n)), now = num(row.new);
+    const pad = "\u00a0".repeat(Math.max(0, Math.round(NUM / (this.charW || 7.2)) - now.length));
+    return div().w(NUM * 2).flex_none().pr(10).flex().justify_end().line_height(`${ROW}px`)
+      .text_color(c ? t.foreground : t.dim).when(Boolean(c), (e) => e.bg(c[1])).child(num(row.old) + pad + now);
+  }
+
+  // The characters of the code font that fit in a diff line's code, once both are measured; 0 draws every line to wrap.
+  cols() {
+    return this.diffWidth && this.charW ? Math.floor((this.diffWidth - 10 - CODE_X - 12) / this.charW) - 1 : 0;
   }
 
   // Laid out as GitHub's unified diff: old and new numbers in a tinted gutter, the sign, then the code.
@@ -865,8 +911,6 @@ export default class Review extends View {
   diffRow(row, i, t, sel) {
     const c = COLORS[settings().dark ? "dark" : "light"][row.kind];
     const on = Boolean(sel) && i >= sel.from && i <= sel.to;
-    const num = (n) => div().w(NUM).h(ROW).flex_none().px(10).flex().items_center().justify_end()
-      .text_color(c ? t.foreground : t.dim).child(n === null ? "" : String(n));
     if (row.kind === "@") return h_flex().id(`hunk-${i}`).w_full().h(ROW).items_stretch().bg(c[0]).text_color(t.muted)
       .border_l(2).border_color(NONE).cursor_pointer().hover((s) => s.text_color(t.foreground))
       .tooltip("Comment on this hunk")
@@ -879,7 +923,7 @@ export default class Review extends View {
       .when(Boolean(c), (e) => e.bg(c[0])).when(on && !c, (e) => e.bg(t.accent + "14"))
       .hover((s) => s.bg(t.accent + "22"))
       .on_click((ev, cx) => this.startComment(i, ev.modifiers?.shift, cx))
-      .child(h_flex().flex_none().items_start().when(Boolean(c), (e) => e.bg(c[1])).child(num(row.old)).child(num(row.new)))
+      .child(this.gutter(row, c, t))
       .child(div().w(24).h(ROW).flex_none().flex().items_center().justify_center().child(row.kind === " " ? "" : row.kind))
       .child(this.code(row, c?.[2]));
   }
@@ -892,13 +936,35 @@ export default class Review extends View {
     if ((!changed && !hits.length && !tokens.length) || text.length > LONG_LINE) return line ? base.truncate().child(text) : base.child(text);
     const look = settings().dark ? "dark" : "light", colors = SYNTAX[look];
     const cuts = [...new Set([0, text.length, ...(changed ?? []), ...hits.flat(), ...tokens.flatMap(([a, b]) => [a, b])])].sort((a, b) => a - b);
+    // The matches and tokens are in order, so one pass finds the ones each piece is in.
+    const toks = (row.sorted ??= [...tokens].sort((p, q) => p[0] - q[0])), segs = [];
+    for (let k = 0, h = 0, n = 0; k + 1 < cuts.length; k++) {
+      const a = cuts[k], b = cuts[k + 1];
+      while (h < hits.length && hits[h][1] <= a) h++;
+      while (n < toks.length && toks[n][1] <= a) n++;
+      const hit = h < hits.length && hits[h][0] <= a && b <= hits[h][1] ? h : -1;
+      const tok = n < toks.length && toks[n][0] <= a && b <= toks[n][1] ? toks[n] : null;
+      const bg = hit >= 0 ? (hit === current ? CURRENT : FOUND)[look] : changed && a >= changed[0] && b <= changed[1] ? mark : null;
+      segs.push({ text: text.slice(a, b), bg, color: colors[tok?.[2]] ?? null });
+    }
+    const piece = (p) => div().flex_none().when(Boolean(p.bg), (e) => e.bg(p.bg)).when(Boolean(p.color), (e) => e.text_color(p.color)).child(p.text);
+    // A line that fits on one row is a box per color run, spaces joining the run they're in.
+    if (line || fits(text, this.cols())) {
+      const runs = [];
+      for (const s of segs) {
+        const last = runs.at(-1), blank = !/\S/.test(s.text);
+        if (last && last.bg === s.bg && (last.color === s.color || blank)) last.text += s.text;
+        else if (last && last.bg === s.bg && !/\S/.test(last.text)) Object.assign(last, { text: last.text + s.text, color: s.color });
+        else runs.push({ ...s });
+      }
+      // One line: a result row is 20px high and cut at the right.
+      return base.flex().when(line, (e) => e.overflow_hidden()).children(runs.map(piece));
+    }
+    // A longer line wraps at spaces: a box per word, holding its colored pieces.
     const words = [];
     let word = null;
-    for (let k = 0; k + 1 < cuts.length; k++) {
-      const a = cuts[k], b = cuts[k + 1], hit = hits.findIndex(([x, y]) => a >= x && b <= y);
-      const bg = hit >= 0 ? (hit === current ? CURRENT : FOUND)[look] : changed && a >= changed[0] && b <= changed[1] ? mark : null;
-      const color = colors[tokens.find(([x, y]) => a >= x && b <= y)?.[2]] ?? null;
-      for (const part of text.slice(a, b).split(/(\s+)/).filter(Boolean)) {
+    for (const { text: seg, bg, color } of segs) {
+      for (const part of seg.split(/(\s+)/).filter(Boolean)) {
         const space = /^\s/.test(part), end = word?.at(-1);
         // A space ends the word before it, so a wrapped line starts with a word; indentation is a box of its own.
         if (space && end && !word.space && end.bg === bg) { end.text += part; word = null; continue; }
@@ -908,9 +974,7 @@ export default class Review extends View {
         else word.push({ text: part, bg, color });
       }
     }
-    const piece = (p) => div().flex_none().when(Boolean(p.bg), (e) => e.bg(p.bg)).when(Boolean(p.color), (e) => e.text_color(p.color)).child(p.text);
-    // One line: a result row is 20px high and cut at the right.
-    return (line ? base.flex().overflow_hidden() : base.flex().flex_wrap())
+    return base.flex().flex_wrap()
       .children(words.map((w) => (w.length === 1 ? piece(w[0]) : h_flex().flex_none().children(w.map(piece)))));
   }
 
@@ -938,11 +1002,9 @@ export default class Review extends View {
     }
     if (it.type === "gap") return slice(h_flex().w_full().h(ROW).pl(NUM * 2 + 12).items_center().text_color(t.dim).child("⋯"));
     const row = it.row, c = COLORS[settings().dark ? "dark" : "light"][row.kind];
-    const num = (n) => div().w(NUM).h(ROW).flex_none().px(10).flex().items_center().justify_end()
-      .text_color(c ? t.foreground : t.dim).child(n === null ? "" : String(n));
     return slice(h_flex().w_full().h(ROW).items_stretch().cursor_pointer().border_l(2).border_color(current >= 0 ? t.accent : NONE)
       .when(Boolean(c), (e) => e.bg(c[0]))
-      .child(h_flex().flex_none().when(Boolean(c), (e) => e.bg(c[1])).child(num(row.old)).child(num(row.new)))
+      .child(this.gutter(row, c, t))
       .child(div().w(24).h(ROW).flex_none().flex().items_center().justify_center().child(row.kind === " " ? "" : row.kind))
       .child(this.code(row, c?.[2], true, current)));
   }
@@ -1110,13 +1172,21 @@ export default class Review extends View {
         .on_click((_e, cx) => this.toggleViewed(openFile, cx))
         .child(this.checkbox("viewed-open", this.isViewed(openFile), t, (cx) => this.toggleViewed(openFile, cx)))
         .child("Viewed")) : null;
-    // A plain column: comments wrap to their own height under their line.
-    // A new id for each file and each search jump: the column starts at its top, not where the last one was scrolled.
-    const diffList = scrolled(`review-diff-${this.open}-${this.jumps ?? 0}`, v_flex().w_full().flex_none().pr(10).pb(24)
+    // A plain column: comments wrap to their own height under their line; its rows are the scroll area's own children, so a page can open at its bottom. They don't shrink, so a wrapped line keeps its height.
+    // A new id for each file, page and search jump: the column starts at its top, not where the last one was scrolled.
+    const diffId = `review-diff-${this.open}-${this.jumps ?? 0}`, diffScroll = this.diffScroll && this.diffScroll.jumps === this.jumps ? this.diffScroll.handle : null;
+    const diffList = div().relative().flex_1().min_w(0).min_h(0)
+      .child(v_flex().id(diffId).size_full().overflow_y_scroll().when(Boolean(diffScroll), (e) => e.track_scroll(diffScroll)).pr(10).pb(24)
+      .on_size_change((size, cx) => { if (size.width !== this.diffWidth) { this.diffWidth = size.width; cx.notify(); } })
       .font_family(settings().font_family ?? "JetBrains Mono").text_size(12)
-      .children((openFile ? items : []).map((it) => (it.type === "row" ? this.diffRow(it.row, it.i, t, sel) : it.type === "fold" ? this.foldRow(it, t) : it.type === "editor" ? this.editorRow(t, it.lost) : this.commentRow(it, t))))
+      .children((openFile ? items : []).map((it) => (it.type === "row" ? this.diffRow(it.row, it.i, t, sel) : it.type === "fold" ? this.foldRow(it, t) : it.type === "editor" ? this.editorRow(t, it.lost) : this.commentRow(it, t)).flex_none()))
       .when(Boolean(this.truncated) && !items.some((it) => it.type === "fold" && !it.up), (e) => e.child(div().px(16).py(8).text_size(11).text_color(t.dim)
-        .child(`Showing the first ${MAX_LINES.toLocaleString()} lines of this file.`))));
+        .child(`Showing the first ${MAX_LINES.toLocaleString()} lines of this file.`))))
+      .child(div().absolute().top(0).bottom(0).right(0).w(10).child(Scrollbar.vertical(diffId).size_full().mode("always")))
+      // Twenty characters of the code font, unseen, give its width: which lines fit on one row.
+      .child(div().id("char-probe").absolute().top(0).left(0).whitespace_nowrap().text_color(NONE)
+        .font_family(settings().font_family ?? "JetBrains Mono").text_size(12).child("0".repeat(20))
+        .on_size_change((size, cx) => { if (size.width / 20 !== this.charW) { this.charW = size.width / 20; cx.notify(); } }));
     // While searching, every match in one list, until a result or a file is opened.
     const hit = results?.matches[Math.min(this.current, results.matches.length - 1)];
     // The whole panel is the cards' grey, below the last card too.
