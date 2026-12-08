@@ -36,8 +36,6 @@ const headingMark = (t, kind) => {
   if (kind === "terminal") return box(svg("mods/metro-chrome/icons/terminal.svg").size(12).text_color(t.muted));
   return null;
 };
-// Sections that show their first five, with a row under them for the rest.
-const SHORT = new Set(["sec-1", "sec-terminal"]);
 // How long a box takes to slide to its new place, and to fade in or out.
 const MOVE = { duration: 260, easing: "ease-in-out" };
 const FADE = 180;
@@ -608,16 +606,6 @@ export default class Agents extends View {
         .when(g.members.length > 5, (el) => el.child(div().size(22).flex_none().rounded_full().border(1).border_color(t.border)
           .flex().items_center().justify_center().text_size(11).text_color(t.muted).child(String(g.members.length))));
     };
-    // Idle and Terminals show their first five; a row under them shows the rest.
-    const IDLE_SHOWN = 5;
-    const more = (g, n) => h_flex().id(`${g.id}-more`).h(28).flex_none().px(10).gap(10).items_center().rounded(8)
-      .border(1).border_color("#00000000").text_size(12).text_color(t.dim)
-      .on_hover((over, cx) => { if (over) this.hovered = `${g.id}-more`; else if (this.hovered === `${g.id}-more`) this.hovered = null; cx.notify(); })
-      .when(this.hovered === `${g.id}-more`, (el) => el.bg(t.background).border_color(t.dim).text_color(t.foreground))
-      .role("button").accessibility_label(this.expanded?.[g.id] ? "Show fewer" : `Show ${n} more`)
-      .on_click((_e, cx) => { this.expanded = { ...this.expanded, [g.id]: !this.expanded?.[g.id] }; cx.notify(); })
-      .child(div().w(14).flex_none())
-      .child(this.expanded?.[g.id] ? "Show fewer" : `${n} more`);
     // A project's avatar, in its color from Projects, and title above each run of its agents. The run hangs from
     // a rail in that color, starting under the avatar, the rows indented past it, as Projects draws a project.
     const colors = shared("space.colors") ?? {};
@@ -646,8 +634,7 @@ export default class Agents extends View {
         return { run, name: `${g.id}-${pk}${n > 1 ? `-${n}` : ""}` };
       });
     };
-    const shownOf = (g) => SHORT.has(g.id) && !this.expanded?.[g.id] ? g.members.slice(0, IDLE_SHOWN) : g.members;
-    const runKey = this.runKeys(groups.flatMap((g) => runsOf(g, shownOf(g))));
+    const runKey = this.runKeys(groups.flatMap((g) => runsOf(g, g.members)));
     const bySpace = (g, as) => {
       runsOf(g, as).forEach(({ run, name }, ri) => {
         const key = runKey.get(name);
@@ -667,9 +654,7 @@ export default class Agents extends View {
     groups.forEach((g, i) => {
       sec = g.status; const span = { g, i, from: items.length }; spans.push(span);
       put(`head-${g.id}`, () => header(g, i), i > 0 ? 58 : 24);
-      if (!SHORT.has(g.id) || g.members.length <= IDLE_SHOWN) return bySpace(g, g.members);
-      bySpace(g, shownOf(g));
-      put(`${g.id}-more`, () => more(g, g.members.length - IDLE_SHOWN), 28);
+      bySpace(g, g.members);
     });
     for (let s = 0; s < spans.length; s++) spans[s].to = (spans[s + 1]?.from ?? items.length) - 1;
     // The first heading sits 18px down: the first section's card starts 8px under the bar above, as far as from the sides.
