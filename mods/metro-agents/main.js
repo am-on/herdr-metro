@@ -122,6 +122,8 @@ export default class Agents extends View {
     this.changed = JSON.parse(localStorage.getItem("changed") ?? "{}");
     // Each agent's section and its place in it (lowest first), kept across restarts; see slot().
     this.slots = JSON.parse(localStorage.getItem("slots") ?? "{}");
+    // Each project's place in each section and its lowest row key, by `<section>|<project>`; see place().
+    this.places = new Map();
     // When each agent and project title last changed section (ms): while it slides, it's drawn over the rest.
     this.movedAt = {};
     // Older installs kept pins in this list's storage; move them over once.
@@ -200,6 +202,20 @@ export default class Agents extends View {
 
   key(a) {
     return this.slots[a.address]?.k ?? 0;
+  }
+
+  // A project's place in a section moves only when a row arrives: a project new to a section goes first when its row
+  // is the section's first (`top`), else last, and one whose lowest row key `k` drops goes first. A row closing or
+  // leaving never moves a project. Without `k` a project keeps the place it came in at, last.
+  place(live, section, project, k, top = false) {
+    const id = `${section}|${project}`;
+    live.add(id);
+    const others = [...this.places].filter(([o]) => o !== id && o.startsWith(`${section}|`)).map(([, v]) => v.at);
+    const first = others.length ? Math.min(...others) - 1 : 0, last = others.length ? Math.max(...others) + 1 : 0;
+    const was = this.places.get(id);
+    const at = !was ? (top ? first : last) : k != null && k < was.k ? first : was.at;
+    this.places.set(id, { at, k });
+    return at;
   }
 
   // An agent that finishes on screen goes from working straight to idle, and looking at a done agent makes it idle.
@@ -341,12 +357,18 @@ export default class Agents extends View {
     this.slot(list, sectionOf);
     list = [...list].sort((x, y) => placeOf(y) - placeOf(x) || this.key(x) - this.key(y) || y.seq - x.seq);
     // Within a section an agent joins the others of its project (as Projects groups spaces: a repo's worktrees
-    // together), projects in the order of their first agent.
+    // together), projects in their kept places (see place()).
     const projects = shared("projects.of") ?? {};
     const projectOf = (a) => projects[a.space] ?? { key: a.space, name: a.space_name, lead: a.space };
-    const firstOf = new Map();
-    list.forEach((a, i) => { const k = `${sectionOf(a)}|${projectOf(a).key}`; if (!firstOf.has(k)) firstOf.set(k, i); });
-    list.sort((x, y) => placeOf(y) - placeOf(x) || firstOf.get(`${sectionOf(x)}|${projectOf(x).key}`) - firstOf.get(`${sectionOf(y)}|${projectOf(y).key}`));
+    const live = new Set(), opened = new Set();
+    const firstOf = new Map(), groupOf = new Map();
+    list.forEach((a, i) => {
+      const k = `${sectionOf(a)}|${projectOf(a).key}`, top = !opened.has(sectionOf(a));
+      opened.add(sectionOf(a));
+      if (!firstOf.has(k)) { firstOf.set(k, i); groupOf.set(k, this.place(live, sectionOf(a), projectOf(a).key, this.key(a), top)); }
+    });
+    const groupKey = (a) => `${sectionOf(a)}|${projectOf(a).key}`;
+    list.sort((x, y) => placeOf(y) - placeOf(x) || groupOf.get(groupKey(x)) - groupOf.get(groupKey(y)) || firstOf.get(groupKey(x)) - firstOf.get(groupKey(y)));
     this.prunePins(all);
     const pinned = this.pins.map((p) => list.find((a) => a.address === p)).filter(Boolean);
     const rest = list.filter((a) => !this.pins.includes(a.address));
@@ -500,11 +522,14 @@ export default class Agents extends View {
       if (!s || !kind) return [];
       return [{ kind, address: `${kind}:${p.pane}`, p, space: s.id, space_name: s.name, tab: p.tab, focused: p.pane === focusedPane }];
     });
-    // A project's panes together, projects in the order of their first.
-    const byProject = (xs) => {
-      const first = new Map();
-      xs.forEach((x, i) => { if (!first.has(projectOf(x).key)) first.set(projectOf(x).key, i); });
-      return [...xs].sort((x, y) => first.get(projectOf(x).key) - first.get(projectOf(y).key));
+    // A project's panes together, projects in their kept places (see place()).
+    const byProject = (section, xs) => {
+      const first = new Map(), group = new Map();
+      xs.forEach((x, i) => {
+        const p = projectOf(x).key;
+        if (!first.has(p)) { first.set(p, i); group.set(p, this.place(live, section, p)); }
+      });
+      return [...xs].sort((x, y) => group.get(projectOf(x).key) - group.get(projectOf(y).key) || first.get(projectOf(x).key) - first.get(projectOf(y).key));
     };
     const homeDir = home();
     const tilde = (dir) => (dir && homeDir && (dir === homeDir || dir.startsWith(homeDir + "/")) ? "~" + dir.slice(homeDir.length) : dir);
@@ -559,7 +584,8 @@ export default class Agents extends View {
       if (groups.at(-1)?.id === id) groups.at(-1).members.push(a);
       else groups.push({ id, label: SECTION[r], status: SECTION_STATUS[r], members: [a] });
     }
-    const reviews = byProject(others.filter((x) => x.kind === "review")), shells = byProject(others.filter((x) => x.kind === "terminal"));
+    const reviews = byProject("review", others.filter((x) => x.kind === "review")), shells = byProject("terminal", others.filter((x) => x.kind === "terminal"));
+    for (const id of this.places.keys()) if (!live.has(id)) this.places.delete(id);
     if (reviews.length) groups.push({ id: "sec-review", label: "Reviews", status: "review", members: reviews });
     if (shells.length) groups.push({ id: "sec-terminal", label: "Terminals", status: "terminal", members: shells });
 
