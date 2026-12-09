@@ -3,7 +3,7 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, Button, Scrollbar } from "gpui-base";
-import { agents, terminals, panes, spaces, focused, run, hc, home, theme, shared, setShared, setAgentOrder, layout } from "herdr";
+import { agents, terminals, panes, spaces, focused, run, hc, home, theme, shared, setShared, setAgentOrder, layout, checking } from "herdr";
 
 // The list's × closes without asking, even a space's last pane, which closes the space (its folder and worktree stay).
 function closePane(pane) {
@@ -31,6 +31,7 @@ const headingMark = (t, kind) => {
   if (kind === "done") return box(div().size(8).rounded_full().bg(t.done));
   if (kind === "idle") return box(div().size(8).rounded_full().border(1.5).border_color(t.dim));
   if (kind === "check") return box(svg("mods/metro-chrome/icons/bookmark-filled.svg").size(11).text_color(t.accent));
+  if (kind === "monitoring") return box(svg("mods/metro-chrome/icons/eye.svg").size(12).text_color(t.ansi6));
   if (kind === "pinned") return box(svg("mods/metro-chrome/icons/pin.svg").size(12).text_color(MARK.ansi1));
   if (kind === "review") return box(svg("mods/metro-chrome/icons/git-compare.svg").size(12).text_color(t.muted));
   if (kind === "terminal") return box(svg("mods/metro-chrome/icons/terminal.svg").size(12).text_color(t.muted));
@@ -41,7 +42,11 @@ const MOVE = { duration: 260, easing: "ease-in-out" };
 const FADE = 180;
 // How long a finished agent you've looked at waits, once you've left it and its rows, before dropping to Idle.
 const LINGER = 1000;
-const RANK = { blocked: 4, done: 3, check: 2.5, working: 2, idle: 1 };
+const RANK = { blocked: 4, done: 3, check: 2.5, working: 2, monitoring: 1.5, idle: 1 };
+// Monitoring: Claude Code still says working after its turn ended, while a background shell or agent it started runs
+// ("1 shell still running"); it reports no message while it works itself. herdr-core has that message, agents() doesn't.
+const MONITOR_POLL = 2000;
+const monitoringOf = (st) => st?.state === "working" && /still running/i.test(st.msg ?? "");
 // "Check again": an agent the person marked to come back to, a label on its terminal until the agent works again (metro-tabs clears it).
 const CHECK = "metro.check";
 const setCheck = (address, on) => hc(["label", address, `${CHECK}=${on ? "1" : ""}`]);
@@ -51,10 +56,10 @@ const kidStatus = (k, listed) => {
   const s = listed.get(k.address) ?? k.status;
   return s === "error" ? "blocked" : s === "done" ? "idle" : s;
 };
-const SECTION = { 4: "Needs you", 3: "Done", 2.5: "Check again", 2: "Working", 1: "Idle" };
-// Where each section sits, top first: Done right above Idle, so an agent you've looked at drops to the next section.
-const PLACE = { 4: 5, 2: 4, 2.5: 3, 3: 2, 1: 1 };
-const SECTION_STATUS = { 4: "blocked", 3: "done", 2.5: "check", 2: "working", 1: "idle" };
+const SECTION = { 4: "Needs you", 3: "Done", 2.5: "Check again", 2: "Working", 1.5: "Monitoring", 1: "Idle" };
+// Where each section sits, top first: what needs the person (Needs you, Done, Check again), then Working, Monitoring, Idle.
+const PLACE = { 4: 6, 3: 5, 2.5: 4, 2: 3, 1.5: 2, 1: 1 };
+const SECTION_STATUS = { 4: "blocked", 3: "done", 2.5: "check", 2: "working", 1.5: "monitoring", 1: "idle" };
 
 // What a stored color name looks like on an avatar (the same in every mod
 // that draws space avatars): one strong color per hue, light and dark alike.
@@ -77,6 +82,7 @@ const badge = (t, kind, bg) => {
   else if (kind === "done") parts.push(dot(8).bg(t.done));
   else if (kind === "idle") parts.push(dot(8).border(1.5).border_color(t.idle ?? t.dim));
   else if (kind === "check") parts.push(svg("mods/metro-chrome/icons/bookmark-filled.svg").absolute().left(1).top(1).size(10).text_color(t.accent));
+  else if (kind === "monitoring") parts.push(svg("mods/metro-chrome/icons/eye.svg").absolute().left(1).top(1).size(10).text_color(t.ansi6));
   else return null;
   return div().absolute().left(8).top(8).size(12).children(parts);
 };
@@ -107,7 +113,11 @@ function gitMarks(t, g, id) {
 }
 
 export default class Agents extends View {
-  init(_props) {
+  init(_props, cx) {
+    // Agents only monitoring, address -> what they wait on; shared as `agents.monitoring` for the tabs, pane headers and
+    // overview.
+    this.monitoring = shared("agents.monitoring") ?? {};
+    if (!checking()) cx.timer.every(MONITOR_POLL, (cx) => this.pollMonitoring(cx));
     this.folded = JSON.parse(localStorage.getItem("folded") ?? "{}");
     // Each box's measured height, by key; what left the list, fading where it was.
     this.heights = {};
@@ -126,6 +136,31 @@ export default class Agents extends View {
     this.movedAt = {};
     // Older installs kept pins in this list's storage; move them over once.
     if (shared("agents.pins") == null && localStorage.getItem("pins")) setShared("agents.pins", JSON.parse(localStorage.getItem("pins")));
+  }
+
+  // Asks herdr-core what each working agent last said; only agents saying working are asked.
+  pollMonitoring(cx) {
+    if (this.polling) return;
+    const working = agents().filter((a) => a.status === "working").map((a) => a.address);
+    if (!working.length && !Object.keys(this.monitoring).length) return;
+    this.polling = true;
+    cx.spawn(async (cx) => {
+      const next = {};
+      try {
+        await Promise.all(working.map(async (address) => {
+          const r = await hc(["get", address, "--json"]).catch(() => null);
+          let d = null;
+          try { d = r?.code === 0 ? JSON.parse(r.stdout) : null; } catch {}
+          if (!monitoringOf(d?.status)) return;
+          const tasks = Object.values(d.records ?? {}).filter((x) => x?.state === "working").map((x) => x.title).filter(Boolean);
+          next[address] = tasks.join(" · ") || d.status.msg;
+        }));
+      } finally { this.polling = false; }
+      if (JSON.stringify(next) === JSON.stringify(this.monitoring)) return;
+      this.monitoring = next;
+      setShared("agents.monitoring", next);
+      cx.notify();
+    });
   }
 
   // Pins live in shared `agents.pins`.
@@ -255,7 +290,9 @@ export default class Agents extends View {
   }
 
   // Its state as shown: an agent held in Done counts as done.
+  // A working agent that only waits on a background shell shows as monitoring.
   shownStatus(a) {
+    if (a.status === "working" && this.monitoring[a.address] != null) return "monitoring";
     return a.status === "idle" && this.doneAt[a.address] != null ? "done" : a.status;
   }
 
@@ -496,6 +533,7 @@ export default class Agents extends View {
           .children([this.status(t, fromKid ? { status: kid } : { status: marked ? "check" : this.shownStatus(a) },
             a.focused || this.hovered === a.address ? t.background : t.chrome, fromKid ? " (sub-agent)" : "")
             ?.id(`status-${a.address}`)
+            .when(!fromKid && this.monitoring[a.address] != null, (el) => el.tooltip(`Monitoring: ${this.monitoring[a.address]}`))
             .when(canMark, (el) => el.cursor_pointer().on_click((_e, cx) => { cx.stop_propagation(); setCheck(a.address, !marked); }))].filter(Boolean)))
         .child(h_flex().flex_1().min_w(0).gap(8).items_center()
           .child(div().min_w(0).truncate().text_color(idle ? t.muted : t.foreground).child(name)))
@@ -601,7 +639,7 @@ export default class Agents extends View {
         .text_size(11)
         // Working is green, as its spinner; Idle's theme color is a faint grey meant for marks, so its header is a dark grey.
         .children([headingMark(t, g.status)].filter(Boolean))
-        .child(div().min_w(0).truncate().font_family(BOLD).font_weight(700).text_size(14).text_color({ check: t.accent, working: t.ansi2, pinned: MARK.ansi1, idle: t.foreground + "bb", review: t.foreground + "bb", terminal: t.foreground + "bb" }[g.status] ?? t[g.status] ?? t.dim).child(g.label))
+        .child(div().min_w(0).truncate().font_family(BOLD).font_weight(700).text_size(14).text_color({ check: t.accent, working: t.ansi2, monitoring: t.ansi6, pinned: MARK.ansi1, idle: t.foreground + "bb", review: t.foreground + "bb", terminal: t.foreground + "bb" }[g.status] ?? t[g.status] ?? t.dim).child(g.label))
         // A count only where the rows don't show it at a glance: past five. Ringed, as Spaces' hidden worktrees.
         .when(g.members.length > 5, (el) => el.child(div().size(22).flex_none().rounded_full().border(1).border_color(t.border)
           .flex().items_center().justify_center().text_size(11).text_color(t.muted).child(String(g.members.length))));
@@ -672,7 +710,7 @@ export default class Agents extends View {
     // Each section sits on a light card, a third of the way from white to the sidebar's grey, tinted 4% with its color (7%
     // for Working, the one to watch), mixed solid: rows are opaque boxes so a sliding one hides what it passes, and they
     // take the card's color.
-    const SEC_COLOR = { blocked: t.blocked, working: t.ansi2, pinned: MARK.ansi1, check: t.accent, done: t.done, idle: t.foreground, terminal: t.foreground, review: t.ansi5 };
+    const SEC_COLOR = { blocked: t.blocked, working: t.ansi2, monitoring: t.ansi6, pinned: MARK.ansi1, check: t.accent, done: t.done, idle: t.foreground, terminal: t.foreground, review: t.ansi5 };
     const mix = (a, b, f) => { const p = (h, i) => parseInt(h.slice(1 + 2 * i, 3 + 2 * i), 16); return "#" + [0, 1, 2].map((i) => Math.round(p(a, i) * (1 - f) + p(b, i) * f).toString(16).padStart(2, "0")).join(""); };
     const secBg = (s) => mix(mix(t.background, t.chrome, 0.33), SEC_COLOR[s] ?? t.foreground, s === "working" ? 0.07 : 0.04);
     const secEdge = (s) => mix(t.chrome, SEC_COLOR[s] ?? t.foreground, s === "working" ? 0.2 : 0.12);

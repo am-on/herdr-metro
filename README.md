@@ -6,7 +6,7 @@ A layout for the [Herdr app](https://herdr.dev) for running many coding agents a
 
 ## What you get
 
-**Agents, by what they need from you.** The sidebar sorts every agent into Needs you, Working, Check again, Done and Idle, each section on a card of its color, each agent under its project. A badge on the agent's logo shows its state: red when it's waiting on you, blue when it finished, a breathing green dot while it works. Mark a finished agent **Check again** and it keeps a bookmark until it works again, even across restarts.
+**Agents, by what they need from you.** The sidebar sorts every agent into Needs you, Done, Check again, Working, Monitoring and Idle, each section on a card of its color, each agent under its project. A badge on the agent's logo shows its state: red when it's waiting on you, blue when it finished, a breathing green dot while it works, an eye while it only waits on something it left running in the background (a CI watcher, say). Mark a finished agent **Check again** and it keeps a bookmark until it works again, even across restarts.
 
 **A tab bar that knows the branch.** Next to the tabs: how far the branch is behind `origin`'s default branch, new commits pushed to its pull request on GitHub with a Pull button, its pull request colored by state with approvals and requested changes, and the issue the branch is named after (`fix/312-…`). One click opens each on GitHub. **+** opens a terminal, a new Claude Code or Codex, or the review, in the project you're in.
 

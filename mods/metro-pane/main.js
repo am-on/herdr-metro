@@ -47,9 +47,10 @@ const badge = (t, kind, bg) => {
   else if (kind === "done") parts.push(dot(8).bg(t.done));
   else if (kind === "idle") parts.push(dot(8).border(1.5).border_color(t.idle ?? t.dim));
   else if (kind === "check") parts.push(svg("mods/metro-chrome/icons/bookmark-filled.svg").absolute().left(1).top(1).size(10).text_color(t.accent));
+  else if (kind === "monitoring") parts.push(svg("mods/metro-chrome/icons/eye.svg").absolute().left(1).top(1).size(10).text_color(t.ansi6));
   return div().absolute().left(6).top(6).size(12).children(parts);
 };
-const LABEL = { working: "Working", blocked: "Needs you", done: "Done", idle: "Idle", check: "Check again" };
+const LABEL = { working: "Working", monitoring: "Monitoring", blocked: "Needs you", done: "Done", idle: "Idle", check: "Check again" };
 
 // "Check again": an agent the person marked to come back to, a label on its terminal until the agent works again (metro-tabs clears it).
 const CHECK = "metro.check";
@@ -142,13 +143,14 @@ export default class Pane extends View {
     // A mod pane (a review, a viewer) is called by its tab's name; a terminal by what it runs.
     const name = p.terminal ? namer()(p) : spaces().flatMap((x) => x.tabs).find((c) => c.id === p.tab)?.name || p.title;
     const pic = icon(p.program ?? MOD_PROGRAMS[p.mod], 14, t.muted);
-    // An agent the agents list holds in Done shows as done.
-    const st = p.status === "idle" && (shared("agents.finished") ?? []).includes(p.terminal) ? "done" : p.status;
+    // An agent the agents list holds in Done shows as done, one it sees only monitoring as monitoring.
+    const st = p.status === "working" && (shared("agents.monitoring") ?? {})[p.terminal] != null ? "monitoring"
+      : p.status === "idle" && (shared("agents.finished") ?? []).includes(p.terminal) ? "done" : p.status;
     const pane = p.pane;
     const toolbar = p.mod === "metro-review" ? this.review(t, p) : null;
     const canMark = p.terminal && st != null && st !== "working" && st !== "blocked";
     const marked = canMark && Boolean(terminals().find((k) => k.address === p.terminal)?.labels?.[CHECK]);
-    const kind = marked ? "check" : st === "working" || st === "blocked" || st === "idle" ? st : st === "done" ? "done" : null;
+    const kind = marked ? "check" : ["working", "monitoring", "blocked", "idle", "done"].includes(st) ? st : null;
     const where = !toolbar && panes().filter((x) => x.tab === p.tab).length === 1 ? this.where(t, p) : null;
     // The rounded frame paints the background; rectangular child fills would cover its corners.
     return h_flex()

@@ -28,9 +28,10 @@ const hhmm = (d) => `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinu
 const ghColors = () => (settings().dark ? { underline: "#f78166" } : { underline: "#fd8c73" });
 const underline = () => div().size_full().bg(ghColors().underline);
 
-// The Claude Code agent of a space to hand work to: one that isn't working first, then the latest active.
+// The Claude Code agent of a space to hand work to: one that isn't working (monitoring counts as free) first, then the latest active.
+const busy = (a) => a.status === "working" && !monitoring(a.address);
 const claudeIn = (space) => agents().filter((a) => a.space === space && /claude/i.test(a.app ?? ""))
-  .sort((a, b) => (a.status === "working") - (b.status === "working") || b.seq - a.seq)[0] ?? null;
+  .sort((a, b) => busy(a) - busy(b) || b.seq - a.seq)[0] ?? null;
 
 // Mod panes have no program; these ones get an icon of their own.
 const MOD_PROGRAMS = { "metro-review": { name: "Review", icon: "mods/metro-chrome/icons/git-compare.svg", tint: true } };
@@ -40,8 +41,10 @@ const MOD_PROGRAMS = { "metro-review": { name: "Review", icon: "mods/metro-chrom
 const CHECK = "metro.check";
 const checkedSet = () => new Set(terminals().filter(k => k.labels?.[CHECK]).map(k => k.address));
 const setCheck = (address, on) => hc(["label", address, `${CHECK}=${on ? "1" : ""}`]);
-// An agent's state as shown: one the agents list holds in Done counts as done.
-const shownStatus = (a) => a.status === "idle" && (shared("agents.finished") ?? []).includes(a.address) ? "done" : a.status;
+// An agent the agents list sees only monitoring (Claude Code saying working while a background shell runs).
+const monitoring = (address) => (shared("agents.monitoring") ?? {})[address] != null;
+// An agent's state as shown: one the agents list holds in Done counts as done, one only monitoring as monitoring.
+const shownStatus = (a) => a.status === "working" && monitoring(a.address) ? "monitoring" : a.status === "idle" && (shared("agents.finished") ?? []).includes(a.address) ? "done" : a.status;
 const checkMark = (t) => svg("mods/metro-chrome/icons/bookmark-filled.svg").size(12).flex_none().text_color(t.accent);
 
 const blockedMark = (t) => div().size(14).flex_none().rounded(4).bg(t.blocked + "26").text_size(11).font_bold().text_color(t.blocked).flex().items_center().justify_center().child("!");
@@ -64,6 +67,7 @@ const badge = (t, kind, bg) => {
   else if (kind === "done") parts.push(dot(8).bg(t.done));
   else if (kind === "idle") parts.push(dot(8).border(1.5).border_color(t.idle ?? t.dim));
   else if (kind === "check") parts.push(svg("mods/metro-chrome/icons/bookmark-filled.svg").absolute().left(1).top(1).size(10).text_color(t.accent));
+  else if (kind === "monitoring") parts.push(svg("mods/metro-chrome/icons/eye.svg").absolute().left(1).top(1).size(10).text_color(t.ansi6));
   return div().absolute().left(6).top(6).size(12).children(parts);
 };
 
@@ -412,7 +416,9 @@ export default class Tabs extends View {
       // Any tab with an agent shows its state, an idle one a grey ring.
       const doneLive = live.some(a => a.tab === c.id && shownStatus(a) === "done");
       const idle = mine.some(p => p.status != null) && c.status !== "working" && c.status !== "blocked" && !flagged.length && !doneLive;
-      const kind = c.status === "working" || c.status === "blocked" ? c.status : flagged.length ? "check" : doneLive ? "done" : idle ? "idle" : null;
+      // A working tab whose working agents are all only monitoring shows the eye.
+      const busyHere = agents().filter(a => a.tab === c.id && a.status === "working");
+      const kind = c.status === "working" && busyHere.length && busyHere.every(a => monitoring(a.address)) ? "monitoring" : c.status === "working" || c.status === "blocked" ? c.status : flagged.length ? "check" : doneLive ? "done" : idle ? "idle" : null;
       // Equal-width flat tabs split by hairlines; the active one takes the pane's paper and GitHub's orange underline.
       const row = h_flex().flex_1().min_w(0).px(12).gap(8).items_center()
         // The logo carries the state as a badge; click the bookmark to clear it, or a done badge to keep the agent
