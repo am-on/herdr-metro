@@ -103,7 +103,7 @@ scripts/demo.sh stop    # close it and delete its folder
 
 ## Credits
 
-metro started from [herdr-t3](https://github.com/JinJieBeWater/herdr-t3) and Herdr's own mods, both Apache-2.0. It has its own design now, and much of their code is still in it.
+metro started from [herdr-t3](https://github.com/JinJieBeWater/herdr-t3) and Herdr's own mods, both Apache-2.0. It has its own design now, and much of their code is still in it. The review's diff scrolls with a scroller adapted from [herdr-gitview](https://github.com/ChmaraX/herdr-gitview) (MIT, its notice in `mods/metro-review/scroller.js`).
 
 ## License
 

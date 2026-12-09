@@ -1,41 +1,26 @@
 // A full-tab diff review: uncommitted changes, the last commit or the whole branch, comments on lines, sent to an agent.
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, TextareaState, Textarea, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, TextareaState, Textarea, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
+import { Scroller, unzoom } from "./scroller.js";
 import { namer } from "./name.js";
 import { spaces, panes, agents, focused, props, shared, setShared, nextCommand, knownAgents, run, exec, hc, readTextFile, watchFolder, theme, settings, notify, openOverlay, closeOverlay } from "herdr";
 import { untrackedLines } from "./untracked.js";
-import { SYNTAX, highlight } from "./syntax.js";
+import { SYNTAX, highlightSoon } from "./syntax.js";
 
 // Reads write nothing under .git, so the folder watch doesn't wake on its own refresh.
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 const MAX_LINES = 2000;
 // A line longer than this is drawn as plain text: a box per word, as colored lines take, would be too many to draw in time.
 const LONG_LINE = 1000;
-// The boxes a diff draws at once: a render past about 6,000 is cut off, so a longer diff shows a page of this many at a time, two-thirds of that.
-const PAGE = 4000;
-// A posted comment's card, in boxes.
-const COMMENT_COST = 30;
-// The lines of the page before that the next page of a long diff shows again, so the cut between them can be read across.
-const OVERLAP = 20;
-// What a diff line costs to draw, in boxes: LINE_COST for the line itself, then a box per color run when it fits on one row,
-// else per word and colored piece.
-const LINE_COST = 5;
-function rowCost(row, cols) {
-  if (!row.side) return LINE_COST / 2;
-  if (row.text.length > LONG_LINE) return LINE_COST;
-  row.runs ??= runCount(row);
-  row.words ??= (row.text.match(/\S+/g)?.length ?? 0) + (row.tokens?.length ?? 0);
-  return LINE_COST + (fits(row.text, cols) ? row.runs : row.words);
+// A line's width in characters of the code font, a tab counted as eight.
+function width(text) {
+  let w = text.length;
+  if (text.indexOf("\t") >= 0) for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 9) w += 7;
+  return w;
 }
-// The colored tokens and the uncolored text between them.
-function runCount(row) {
-  let n = 0, at = 0;
-  for (const [a, b] of row.tokens ?? []) { if (/\S/.test(row.text.slice(at, a))) n++; n++; at = b; }
-  return n + (/\S/.test(row.text.slice(at)) ? 1 : 0);
-}
-// Whether a line fits on one row of `cols` characters of the code font, a tab counted as eight.
+// Whether a line fits on one row of `cols` characters of the code font.
 function fits(text, cols) {
-  return cols > 0 && text.length + (text.match(/\t/g)?.length ?? 0) * 7 <= cols;
+  return cols > 0 && width(text) <= cols;
 }
 const ROW = 20;
 const MODES = [{ id: "uncommitted", label: "Uncommitted" }, { id: "last", label: "Last commit" }, { id: "branch", label: "Branch" }];
@@ -280,6 +265,9 @@ export default class Review extends View {
     this.showResults = true; // while searching: every match in one list, else the open file
     this.current = 0; // the match next and previous move from
     this.resultsScroll = VirtualListScrollHandle.new();
+    // The open file's diff, drawn a screenful at a time; each comment's and the editor's measured height, by id.
+    this.scroll = new Scroller("review-diff");
+    this.heights = new Map();
     this.search = InputState.new({ placeholder: "Search the changes" });
     this.search.on("change", (_e, cx) => this.setQuery(this.search.value(), cx));
     this.search.on("focus", (_e, cx) => { this.searchFocused = true; cx.notify(); });
@@ -461,7 +449,7 @@ export default class Review extends View {
         this.watch(root, cx);
         if (this.open && !files.some((f) => f.path === this.open)) this.open = null;
         if (!this.open && files.length) this.open = files[0].path;
-        if (this.open) await this.loadDiff(this.open);
+        if (this.open) await this.loadDiff(this.open, cx);
         else this.rows = [];
         if (this.needle()) this.searchChanges(cx);
       } catch (e) {
@@ -476,7 +464,7 @@ export default class Review extends View {
     });
   }
 
-  async loadDiff(path) {
+  async loadDiff(path, cx) {
     const file = this.files.find((f) => f.path === path), root = this.root, on = this.on;
     if (!file) return;
     let lines;
@@ -496,15 +484,18 @@ export default class Review extends View {
       lines = first < 0 ? [file.binary ? "Binary file changed." : "No text diff."] : all.slice(first);
     }
     if (this.open !== path) return;
+    const rows = await highlightSoon(diffRows(cut(lines)), path, () => cx.sleep(0));
+    if (this.open !== path) return;
     this.truncated = lines.length > MAX_LINES;
-    this.rows = highlight(diffRows(cut(lines)), path);
+    this.rows = rows;
+    this.loaded = path;
   }
 
   pick(path, cx) {
     if (this.open === path) return;
-    this.open = path; this.rows = []; this.editing = null; this.page = null;
+    this.open = path; this.rows = []; this.editing = null; this.loaded = null; this.scroll.top = 0;
     cx.spawn(async (cx) => {
-      try { await this.loadDiff(path); } catch (e) { this.rows = diffRows([`Couldn't show this diff: ${e}`]); }
+      try { await this.loadDiff(path, cx); } catch (e) { this.rows = diffRows([`Couldn't show this diff: ${e}`]); }
       cx.notify();
     });
     cx.notify();
@@ -547,6 +538,13 @@ export default class Review extends View {
         if (root !== this.root || mode !== this.mode) return;
         this.corpus = corpus; this.searchError = null;
         this.followMatches(cx);
+        cx.notify();
+        // The matches show at once, their colors a file at a time after them.
+        for (const [path, rows] of corpus) {
+          if (this.corpus !== corpus) break;
+          await highlightSoon(rows, path, () => cx.sleep(0));
+          cx.notify();
+        }
       } catch (e) {
         this.searchError = `Couldn't search the changes: ${String(e.message ?? e).split("\n")[0]}. Press Refresh to try again.`;
       } finally {
@@ -595,7 +593,6 @@ export default class Review extends View {
       const hits = new Map();
       rows.forEach((row, i) => { const n = row.side ? findIn(row.text, needle).length : 0; if (n) hits.set(i, n); });
       if (!hits.size) continue;
-      highlight(rows, f.path);
       items.push({ type: "space", key: `s\u0000${f.path}`, path: f.path });
       items.push({ type: "file", key: `f\u0000${f.path}`, path: f.path, count: [...hits.values()].reduce((a, b) => a + b, 0) });
       let last = -1;
@@ -635,7 +632,6 @@ export default class Review extends View {
     const rows = this.needle() ? this.corpus?.get(path) : null;
     const i = rows ? rows.findIndex((r) => r.side && r.text.toLowerCase().includes(this.needle())) : -1;
     this.jump = i >= 0 ? { path, i, text: rows[i].text } : null;
-    this.page = null;
     this.jumps = (this.jumps ?? 0) + 1;
   }
 
@@ -647,7 +643,6 @@ export default class Review extends View {
     if (k >= 0) this.current = k;
     const it = r.items[at], hit = it.type === "row" ? it : r.items[r.matches[k]?.at];
     this.jump = hit?.row ? { path: it.path, i: hit.i, text: hit.row.text } : null;
-    this.page = null;
     this.jumps = (this.jumps ?? 0) + 1;
     this.showResults = false;
     if (this.open === r.items[at].path) cx.notify();
@@ -808,58 +803,82 @@ export default class Review extends View {
   }
 
   // Diff rows, each comment under its last line and the editor under the lines it covers; the comment being edited gives way to the editor.
+  // Comments whose lines are gone from the diff now (the code changed) stay visible at the top.
   items() {
     const e = this.editing?.path === this.open ? this.editing : null;
     const under = new Map(), lost = [];
     const place = (i, item) => (i < 0 ? lost.push({ ...item, lost: true }) : under.set(i, [...(under.get(i) ?? []), item]));
     for (const c of this.mine().filter((c) => c.path === this.open)) if (c.id !== e?.id) place(this.at(c.to), { type: "comment", c });
     if (e) place(this.at(e.to), { type: "editor" });
-    const editorAt = e ? this.at(e.to) : -1, shown = this.shownRows(editorAt);
-    const rows = this.rows, visible = (i) => !shown || shown.has(i);
-    // Opened from the search, the file starts two lines above its match.
-    let start = 0;
-    const j = this.jump;
-    if (shown && j?.path === this.open) {
-      const at = rows[j.i]?.side && rows[j.i].text === j.text ? j.i : rows.findIndex((r) => r.side && r.text === j.text);
-      if (at >= 0) { start = at; for (let k = 0; k < CONTEXT && start > 0 && rows[start - 1].side; k++) start--; }
+    const shown = this.shownRows(e ? this.at(e.to) : -1), rows = this.rows, out = [...lost];
+    for (let i = 0; i < rows.length; i++) if (!shown || shown.has(i)) { out.push({ type: "row", row: rows[i], i }); out.push(...(under.get(i) ?? [])); }
+    if (this.truncated) out.push({ type: "note" });
+    out.push({ type: "end" });
+    return out;
+  }
+
+  // Opened from the search, the file starts two lines above its match; opened otherwise, at its top. Once its rows are in.
+  revealJump(items) {
+    if (this.jumped === this.jumps || this.loaded !== this.open) return;
+    this.jumped = this.jumps;
+    const j = this.jump, rows = this.rows;
+    let start = -1;
+    if (this.needle() && j?.path === this.open) {
+      start = rows[j.i]?.side && rows[j.i].text === j.text ? j.i : rows.findIndex((r) => r.side && r.text === j.text);
+      for (let k = 0; start > 0 && k < CONTEXT && rows[start - 1].side; k++) start--;
     }
-    const page = this.page?.path === this.open ? this.page : null;
-    if (page) start = Math.min(page.i, rows.length);
-    // A long diff shows a page at a time; the lines before and after it fold into a row each, and the page holds the comment being written.
-    const cost = (i) => rowCost(rows[i], this.cols()) + (under.get(i)?.length ?? 0) * COMMENT_COST;
-    const pageEnd = (from) => {
-      let spent = 0, i = from;
-      for (; i < rows.length; i++) if (visible(i)) { if (spent && spent + cost(i) > PAGE) break; spent += cost(i); }
-      return i;
-    };
-    const pageStart = (to, budget) => {
-      let spent = 0, from = to;
-      for (let i = to - 1; i >= 0; i--) if (visible(i)) { if (spent && spent + cost(i) > budget) break; spent += cost(i); from = i; }
-      return from;
-    };
-    let end = page?.to != null ? Math.min(Math.max(page.to, start + 1), rows.length) : pageEnd(start);
-    if (editorAt >= 0 && (editorAt < start || editorAt >= end)) { start = pageStart(editorAt + 1, PAGE / 2); end = pageEnd(start); }
-    const lines = (from, to) => { let n = 0; for (let i = from; i < to; i++) if (visible(i) && rows[i].side) n++; return n; };
-    const out = [];
-    for (let i = start; i < end; i++) if (visible(i)) { out.push({ type: "row", row: rows[i], i }); out.push(...(under.get(i) ?? [])); }
-    // The pages either side overlap this one by OVERLAP lines.
-    const step = (from, by) => {
-      let i = from;
-      for (let n = 0; n < OVERLAP && (by < 0 ? i > 0 : i < rows.length);) { if (by < 0) i--; if (visible(i) && rows[i].side) n++; if (by > 0) i++; }
-      return i;
-    };
-    const upTo = Math.min(step(start, 1), end), upFrom = pageStart(upTo, PAGE);
-    const downFrom = Math.min(Math.max(step(end, -1), start + 1), rows.length), downTo = pageEnd(downFrom);
-    const above = { type: "fold", up: true, i: upFrom, to: upTo, n: lines(upFrom, start), left: lines(0, start) };
-    const below = { type: "fold", up: false, i: downFrom, n: lines(end, downTo), left: lines(end, rows.length) };
-    // Comments whose lines are gone from the diff now (the code changed) stay visible at the top.
-    return [...lost, ...(above.left ? [above] : []), ...out, ...(below.left ? [below] : [])];
+    const at = start < 0 ? -1 : items.findIndex((it) => it.type === "row" && it.i === start);
+    if (at >= 0) this.scroll.reveal(at, { top: true });
+    else this.scroll.top = 0;
+  }
+
+  // An item's height: what it measured on screen, else what its text should take.
+  sizeOf(it) {
+    const cols = this.cols();
+    if (it.type === "row") {
+      const r = it.row;
+      if (r.measured?.cols === cols) return r.measured.h;
+      // Off screen a line's rows are a guess from its length, cheap enough for every line on every frame; on screen it's measured.
+      return !r.side || cols <= 0 ? ROW : ROW * Math.max(1, Math.ceil(width(r.text) / (cols + 1)));
+    }
+    if (it.type === "end") return 24;
+    const m = this.heights.get(this.heightKey(it));
+    if (m && m.sig === this.heightSig(it)) return m.h;
+    if (it.type === "note") return 34;
+    // A card's text: about six and a half pixels a character in the UI font, 18px lines, then its padding and caption.
+    const body = it.type === "editor" ? this.input.value() : it.c.body;
+    const lines = body.split("\n").reduce((n, l) => n + Math.max(1, Math.ceil((l.length * 6.6) / (CARD - 20 - TEXTAREA_GUTTER))), 0);
+    return lines * 18 + 22 + (it.type === "editor" ? 40 : 0) + (it.lost ? 18 : 0);
+  }
+
+  heightKey(it) {
+    return it.type === "editor" ? "editor" : it.type === "note" ? "note" : `c:${it.c.id}`;
+  }
+
+  heightSig(it) {
+    return it.type === "comment" ? `${this.cols()}|${it.lost ? 1 : 0}|${it.c.body}` : `${this.cols()}`;
+  }
+
+  // What an item measured on screen; a change redraws, so the items under it sit right.
+  sized(it, height, cx) {
+    const h = unzoom(height), cols = this.cols();
+    if (it.type === "row") {
+      if (it.row.measured?.cols === cols && it.row.measured.h === h) return;
+      it.row.measured = { cols, h };
+    } else {
+      const key = this.heightKey(it), sig = this.heightSig(it), was = this.heights.get(key);
+      if (was && was.sig === sig && was.h === h) return;
+      this.heights.set(key, { sig, h });
+    }
+    cx.notify();
   }
 
   // While searching, the rows of the hunks with a match, and of the hunk the comment being written is in; null shows every row.
   shownRows(editorAt) {
     const needle = this.needle();
     if (!needle) return null;
+    const m = this.shownMemo;
+    if (m?.rows === this.rows && m.needle === needle && m.editorAt === editorAt) return m.shown;
     const rows = this.rows, shown = new Set();
     for (let start = 0; start < rows.length;) {
       let end = start + 1; while (end < rows.length && rows[end].kind !== "@") end++;
@@ -868,28 +887,8 @@ export default class Review extends View {
       if (keep) for (let i = start; i < end; i++) shown.add(i);
       start = end;
     }
+    this.shownMemo = { rows, needle, editorAt, shown };
     return shown;
-  }
-
-  // The lines before or after the page on screen, folded; a click shows the page next to it, which keeps OVERLAP lines of this one
-  // where they meet: going down it opens at its top, going up at its bottom.
-  foldRow(it, t) {
-    const of = it.left > it.n ? ` of ${it.left.toLocaleString()}` : "";
-    const what = it.up ? `Show ${it.n.toLocaleString()}${of} line${it.left === 1 ? "" : "s"} above` : `Show ${it.n.toLocaleString()}${of} more line${it.left === 1 ? "" : "s"}`;
-    return h_flex().id(it.up ? "lines-above" : "lines-below").w_full().h(28).pl(NUM * 2 + 12).gap(8).items_center().bg(t.chrome)
-      .when(it.up, (e) => e.border_b(1)).when(!it.up, (e) => e.border_t(1)).border_color(t.border)
-      .cursor_pointer().text_color(t.muted).font_family(settings().ui_font ?? "Geist").text_size(12)
-      .hover((s) => s.text_color(t.foreground))
-      .on_click((_e, cx) => this.showPage(it, cx))
-      .child(svg(`mods/metro-chrome/icons/chevron-${it.up ? "up" : "down"}.svg`).size(13))
-      .child(what);
-  }
-
-  showPage(fold, cx) {
-    this.jump = null; this.page = { path: this.open, i: fold.i, to: fold.up ? fold.to : null }; this.jumps = (this.jumps ?? 0) + 1;
-    this.diffScroll?.handle.release(); this.diffScroll = null;
-    if (fold.up) { this.diffScroll = { jumps: this.jumps, handle: ScrollHandle.new() }; this.diffScroll.handle.scroll_to_item(this.items().length - 1); }
-    cx.notify();
   }
 
   // Both line numbers in one box of the gutter's color: the new one at its right edge, the old one a column of NUM before it,
@@ -917,7 +916,7 @@ export default class Review extends View {
       .on_click((ev, cx) => this.startComment(i, ev.modifiers?.shift, cx))
       .child(div().w(NUM * 2).flex_none().bg(c[1]))
       .child(div().flex_1().min_w(0).px(10).flex().items_center().truncate().child(row.text));
-    if (!row.side) return div().w_full().h(ROW).pl(NUM * 2 + 12).flex().items_center().text_color(t.dim).child(row.text);
+    if (!row.side) return div().id(`note-${i}`).w_full().h(ROW).pl(NUM * 2 + 12).flex().items_center().text_color(t.dim).child(row.text);
     return h_flex().id(`line-${row.side}-${row.number}`).w_full().min_h(ROW).items_stretch().cursor_pointer()
       .border_l(2).border_color(on ? t.accent : NONE)
       .when(Boolean(c), (e) => e.bg(c[0])).when(on && !c, (e) => e.bg(t.accent + "14"))
@@ -933,7 +932,8 @@ export default class Review extends View {
   code(row, mark, line = false, current = -1) {
     const text = row.text, base = div().flex_1().min_w(0).pr(12).line_height(`${ROW}px`);
     const changed = row.mark && mark ? row.mark : null, hits = findIn(text, this.needle()), tokens = row.tokens ?? [];
-    if ((!changed && !hits.length && !tokens.length) || text.length > LONG_LINE) return line ? base.truncate().child(text) : base.child(text);
+    // Plain, too, until the code font is measured: the next frame has its colors.
+    if ((!changed && !hits.length && !tokens.length) || text.length > LONG_LINE || (!line && !this.cols())) return line ? base.truncate().child(text) : base.child(text);
     const look = settings().dark ? "dark" : "light", colors = SYNTAX[look];
     const cuts = [...new Set([0, text.length, ...(changed ?? []), ...hits.flat(), ...tokens.flatMap(([a, b]) => [a, b])])].sort((a, b) => a - b);
     // The matches and tokens are in order, so one pass finds the ones each piece is in.
@@ -1172,21 +1172,27 @@ export default class Review extends View {
         .on_click((_e, cx) => this.toggleViewed(openFile, cx))
         .child(this.checkbox("viewed-open", this.isViewed(openFile), t, (cx) => this.toggleViewed(openFile, cx)))
         .child("Viewed")) : null;
-    // A plain column: comments wrap to their own height under their line; its rows are the scroll area's own children, so a page can open at its bottom. They don't shrink, so a wrapped line keeps its height.
-    // A new id for each file, page and search jump: the column starts at its top, not where the last one was scrolled.
-    const diffId = `review-diff-${this.open}-${this.jumps ?? 0}`, diffScroll = this.diffScroll && this.diffScroll.jumps === this.jumps ? this.diffScroll.handle : null;
-    const diffList = div().relative().flex_1().min_w(0).min_h(0)
-      .child(v_flex().id(diffId).size_full().overflow_y_scroll().when(Boolean(diffScroll), (e) => e.track_scroll(diffScroll)).pr(10).pb(24)
-      .on_size_change((size, cx) => { if (size.width !== this.diffWidth) { this.diffWidth = size.width; cx.notify(); } })
+    // Only the items in view are drawn, each an ordinary element, so a diff of any length draws in time and its lines keep
+    // their clicks and comment editors. Each item's height comes from its text until it has been on screen.
+    // Built only while it shows: the search's results take its place.
+    const diffList = () => {
+    if (openFile) this.revealJump(items);
+    const shownItems = openFile ? items : [];
+    this.scroll.measure(shownItems.map((it) => this.sizeOf(it)));
+    const item = (it) => (it.type === "row" ? this.diffRow(it.row, it.i, t, sel)
+      : it.type === "editor" ? this.editorRow(t, it.lost)
+      : it.type === "comment" ? this.commentRow(it, t)
+      : it.type === "note" ? div().id("truncated-note").px(16).py(8).text_size(11).text_color(t.dim).child(`Showing the first ${MAX_LINES.toLocaleString()} lines of this file.`)
+      : div().id("diff-end").h(24));
+    return div().relative().flex_1().min_w(0).min_h(0)
       .font_family(settings().font_family ?? "JetBrains Mono").text_size(12)
-      .children((openFile ? items : []).map((it) => (it.type === "row" ? this.diffRow(it.row, it.i, t, sel) : it.type === "fold" ? this.foldRow(it, t) : it.type === "editor" ? this.editorRow(t, it.lost) : this.commentRow(it, t)).flex_none()))
-      .when(Boolean(this.truncated) && !items.some((it) => it.type === "fold" && !it.up), (e) => e.child(div().px(16).py(8).text_size(11).text_color(t.dim)
-        .child(`Showing the first ${MAX_LINES.toLocaleString()} lines of this file.`))))
-      .child(div().absolute().top(0).bottom(0).right(0).w(10).child(Scrollbar.vertical(diffId).size_full().mode("always")))
+      .child(this.scroll.view(t, (i) => item(shownItems[i]).flex_none().on_size_change((size, cx) => this.sized(shownItems[i], size.height, cx)),
+        (width, cx) => { this.diffWidth = width; cx.notify(); }))
       // Twenty characters of the code font, unseen, give its width: which lines fit on one row.
       .child(div().id("char-probe").absolute().top(0).left(0).whitespace_nowrap().text_color(NONE)
         .font_family(settings().font_family ?? "JetBrains Mono").text_size(12).child("0".repeat(20))
         .on_size_change((size, cx) => { if (size.width / 20 !== this.charW) { this.charW = size.width / 20; cx.notify(); } }));
+    };
     // While searching, every match in one list, until a result or a file is opened.
     const hit = results?.matches[Math.min(this.current, results.matches.length - 1)];
     // The whole panel is the cards' grey, below the last card too.
@@ -1200,7 +1206,7 @@ export default class Review extends View {
       .when(!results.items.length, (e) => e.child(div().absolute().top(12).left(16).text_color(t.dim).font_family(settings().ui_font ?? "Geist").text_size(13)
         .child(`Nothing in the changes matches “${this.query.trim()}”.`))) : null;
     const diff = v_flex().flex_1().min_w(0).min_h(0).when(Boolean(resultList), (e) => e.child(resultList))
-      .when(!resultList, (e) => e.when(Boolean(fileHead), (e) => e.child(fileHead)).child(diffList));
+      .when(!resultList, (e) => e.when(Boolean(fileHead), (e) => e.child(fileHead)).child(diffList()));
     // Dragging this edge sets the file list's width.
     const edge = div().id("files-edge").w(5).ml(-3).flex_none().cursor_col_resize().hover((s) => s.bg(t.accent + "55"))
       .when(Boolean(this.drag), (e) => e.bg(t.accent + "55"))

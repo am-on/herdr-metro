@@ -234,16 +234,31 @@ function markdown(text, state, push) {
 
 // Gives each row of a file's diff its `tokens`, once. Each side keeps its own state: a context line is on both.
 export function highlight(rows, path) {
-  if (rows.lit) return rows;
+  for (const _ of lighting(rows, path));
+  return rows;
+}
+
+// The same, handing the script back every 10 ms with `pause` (a cx.sleep): Herdr stops a script that runs about 50 ms
+// at once, and a long diff takes longer than that to color.
+export async function highlightSoon(rows, path, pause) {
+  let at = Date.now();
+  for (const _ of lighting(rows, path)) if (Date.now() - at > 10) { await pause(); at = Date.now(); }
+  return rows;
+}
+
+// Colors the rows one at a time, yielding after each.
+function* lighting(rows, path) {
+  if (rows.lit) return;
   rows.lit = true;
   const lang = languageOf(path);
-  if (!lang) return rows;
+  if (!lang) return;
   let old = {}, now = {};
   for (const row of rows) {
     if (row.kind === "@") { old = {}; now = {}; continue; }
     if (!row.side || row.text.length > 1000) continue;
     if (row.kind === "-") row.tokens = tokenize(row.text, lang, old);
     else { row.tokens = tokenize(row.text, lang, now); if (row.kind === " ") old = { ...now }; }
+    delete row.sorted;
+    yield;
   }
-  return rows;
 }
