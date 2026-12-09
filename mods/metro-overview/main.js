@@ -41,6 +41,7 @@ const badge = (t, kind, bg) => {
   else if (kind === "done") parts.push(dot(8).bg(t.done));
   else if (kind === "idle") parts.push(dot(8).border(1.5).border_color(t.idle ?? t.dim));
   else if (kind === "check") parts.push(svg("mods/metro-chrome/icons/bookmark-filled.svg").absolute().left(1).top(1).size(10).text_color(t.accent));
+  else if (kind === "monitoring") parts.push(svg("mods/metro-chrome/icons/eye.svg").absolute().left(1).top(1).size(10).text_color(t.ansi6));
   return div().absolute().left(6).top(6).size(12).children(parts);
 };
 
@@ -106,6 +107,9 @@ export default class Overview extends View {
     this.actions = {};
     this.actionsError = null;
     this.loadActions(cx);
+    // How each agent starts, per machine (programs.json's `run`), asked once so a click starts it at once.
+    this.agentRuns = new Map();
+    cx.spawn(async () => this.loadAgentRuns(null));
     cx.timer.every(3000, (cx) => { if (onScreen()) { this.loadActions(cx); cx.spawn(async (cx) => this.loadMerged(cx)); } });
     this.merged = {}; // project path -> branch -> { number, url } of its latest pull request, when that one merged
     this.mergedAt = 0;
@@ -215,9 +219,23 @@ export default class Overview extends View {
     });
   }
 
+  async loadAgentRuns(machine) {
+    const runs = {};
+    try { for (const k of await knownAgents({ on: machine })) if (k.run) runs[k.key] = k.run; } catch {}
+    this.agentRuns.set(machine ?? null, runs);
+    return runs;
+  }
+
+  // Starts `agent` on `machine` as the + menu starts it; a machine not asked yet is asked first.
+  withAgent(agent, machine, cx, start) {
+    const runs = this.agentRuns.get(machine ?? null);
+    if (runs) return start(runs[agent] ?? [agent]);
+    cx.spawn(async () => start((await this.loadAgentRuns(machine))[agent] ?? [agent]));
+  }
+
   // An action runs in a new tab named after it, in the project's open space (its Main first), else in a new space
   // in its folder; the tabs then show it.
-  runAction(p, a) {
+  runAction(p, a, cx) {
     const live = new Set(spaces().map((s) => s.id));
     const open = p.rows.find((r) => r.space && live.has(r.space) && r.name === "Main") ?? p.rows.find((r) => r.space && live.has(r.space));
     const start = (argv) => {
@@ -229,18 +247,15 @@ export default class Overview extends View {
       } else run("space.new", { folder: p.path, tab: a.name, argv, ...extra, ...(p.machine ? { machine: p.machine } : {}) });
     };
     if (a.run) return start(a.run);
-    // An agent starts as the + menu starts it (programs.json's `run`).
-    knownAgents({ on: p.machine }).then((list) => start(list.find((k) => k.key === a.agent)?.run ?? [a.agent]), () => start([a.agent]));
+    this.withAgent(a.agent, p.machine, cx, start);
   }
 
-  // A closed worktree or project opens as a space with Claude Code as its first tab, started as the + menu starts it
-  // (programs.json's `run`).
-  openWithClaude(folder, machine) {
-    const start = (argv) => {
+  // A closed worktree or project opens as a space with Claude Code as its first tab.
+  openWithClaude(folder, machine, cx) {
+    this.withAgent("claude", machine, cx, (argv) => {
       run("layout.select", { stack: "view", child: "main" });
       run("space.new", { folder, argv, ...(machine ? { machine } : {}) });
-    };
-    knownAgents({ on: machine }).then((list) => start(list.find((k) => k.key === "claude")?.run ?? ["claude"]), () => start(["claude"]));
+    });
   }
 
   // A project's or worktree's right-click menu, in metro-menu: open there with Claude Code, Codex or a terminal
@@ -283,7 +298,7 @@ export default class Overview extends View {
         .role("button").accessibility_label(a.name)
         .tooltip(a.run ? a.run.join(" ") : `${a.agent}: ${a.task ?? ""}`)
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .on_click((_e, cx) => { cx.stop_propagation(); this.runAction(p, a); })
+        .on_click((_e, cx) => { cx.stop_propagation(); this.runAction(p, a, cx); })
         .child(svg(icon).size(12).flex_none())
         .child(a.name);
     });
@@ -329,7 +344,10 @@ export default class Overview extends View {
     const flagged = resting.some((a) => checked.has(a.address));
     const done = live.some((a) => a.tab === c.id && shownStatus(a) === "done");
     const hasAgent = mine.some((p) => p.status != null);
-    const kind = c.status === "working" || c.status === "blocked" ? c.status : flagged ? "check" : done ? "done" : hasAgent ? "idle" : null;
+    // A working tab whose working agents are all only monitoring (metro-agents' `agents.monitoring`) shows the eye.
+    const busy = live.filter((a) => a.tab === c.id && a.status === "working"), monitoring = shared("agents.monitoring") ?? {};
+    const kind = c.status === "working" && busy.length && busy.every((a) => monitoring[a.address] != null) ? "monitoring"
+      : c.status === "working" || c.status === "blocked" ? c.status : flagged ? "check" : done ? "done" : hasAgent ? "idle" : null;
     return { program, name, kind };
   }
 
@@ -401,9 +419,7 @@ export default class Overview extends View {
       return h_flex().id(id).h(38).flex_none().pl(10).pr(6).gap(8).items_center().rounded(9).border(1).border_color(lit ? t.dim : t.border)
         .role("button").accessibility_label(`Open ${row.name} with Claude Code`)
         .on_hover(this.hoverBox(id))
-        .on_click(() => {
-          this.openWithClaude(row.path, project.machine);
-        })
+        .on_click((_e, cx) => this.openWithClaude(row.path, project.machine, cx))
         .on_mouse_down("right", rightClick)
         .child(div().flex_shrink(1).min_w(0).max_w(200).truncate().text_size(13.5).font_family(BOLD).font_weight(600).text_color(t.foreground).child(row.name))
         .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_family(mono).text_color(t.dim).child(branch ?? ""))
@@ -478,9 +494,9 @@ export default class Overview extends View {
       .when(this.drag?.moved && this.drag.key === p.key, (el) => el.opacity(0.35));
     if (line) {
       return base.px(12).py(9).gap(8).role("button").accessibility_label(`Open ${p.name} with Claude Code`)
-        .on_click(() => {
+        .on_click((_e, cx) => {
           if (this.dragged || this.editing) return;
-          this.openWithClaude(p.closed.path, p.machine);
+          this.openWithClaude(p.closed.path, p.machine, cx);
         })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.projectMenu(p, t); })
         .child(this.heading(p, t, [this.claudeHint(lit && !this.editing, t)]))
