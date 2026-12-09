@@ -44,7 +44,7 @@ const setCheck = (address, on) => hc(["label", address, `${CHECK}=${on ? "1" : "
 // An agent the agents list sees only monitoring (Claude Code saying working while a background shell runs).
 const monitoring = (address) => (shared("agents.monitoring") ?? {})[address] != null;
 // An agent's state as shown: one the agents list holds in Done counts as done, one only monitoring as monitoring.
-const shownStatus = (a) => a.status === "working" && monitoring(a.address) ? "monitoring" : a.status === "idle" && (shared("agents.finished") ?? []).includes(a.address) ? "done" : a.status;
+const shownStatus = (a) => (shared("agents.finished") ?? []).includes(a.address) ? "done" : a.status === "working" && monitoring(a.address) ? "monitoring" : a.status;
 const checkMark = (t) => svg("mods/metro-chrome/icons/bookmark-filled.svg").size(12).flex_none().text_color(t.accent);
 
 const blockedMark = (t) => div().size(14).flex_none().rounded(4).bg(t.blocked + "26").text_size(11).font_bold().text_color(t.blocked).flex().items_center().justify_center().child("!");
@@ -418,7 +418,7 @@ export default class Tabs extends View {
       const idle = mine.some(p => p.status != null) && c.status !== "working" && c.status !== "blocked" && !flagged.length && !doneLive;
       // A working tab whose working agents are all only monitoring shows the eye.
       const busyHere = agents().filter(a => a.tab === c.id && a.status === "working");
-      const kind = c.status === "working" && busyHere.length && busyHere.every(a => monitoring(a.address)) ? "monitoring" : c.status === "working" || c.status === "blocked" ? c.status : flagged.length ? "check" : doneLive ? "done" : idle ? "idle" : null;
+      const kind = c.status === "working" && busyHere.length && busyHere.every(a => monitoring(a.address)) ? (doneLive ? "done" : "monitoring") : c.status === "working" || c.status === "blocked" ? c.status : flagged.length ? "check" : doneLive ? "done" : idle ? "idle" : null;
       // Equal-width flat tabs split by hairlines; the active one takes the pane's paper and GitHub's orange underline.
       const row = h_flex().flex_1().min_w(0).px(12).gap(8).items_center()
         // The logo carries the state as a badge; click the bookmark to clear it, or a done badge to keep the agent

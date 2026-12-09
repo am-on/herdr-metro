@@ -127,6 +127,10 @@ export default class Agents extends View {
     // Agents only monitoring, address -> what they wait on; shared as `agents.monitoring` for the tabs, pane headers and
     // overview.
     this.monitoring = shared("agents.monitoring") ?? {};
+    // A turn that ends with a background shell still running keeps reporting working, now with a message.
+    // `busy`: agents last polled really working; `ended`: agents seen going from that to monitoring, not looked at since.
+    this.busy = new Set();
+    this.ended = new Set(JSON.parse(localStorage.getItem("ended") ?? "[]"));
     if (!checking()) cx.timer.every(MONITOR_POLL, (cx) => this.pollMonitoring(cx));
     this.folded = JSON.parse(localStorage.getItem("folded") ?? "{}");
     // Each box's measured height, by key; what left the list, fading where it was.
@@ -152,10 +156,12 @@ export default class Agents extends View {
   pollMonitoring(cx) {
     if (this.polling) return;
     const working = agents().filter((a) => a.status === "working").map((a) => a.address);
+    for (const address of this.ended) if (!working.includes(address)) this.setEnded(address, false);
+    for (const address of this.busy) if (!working.includes(address)) this.busy.delete(address);
     if (!working.length && !Object.keys(this.monitoring).length) return;
     this.polling = true;
     cx.spawn(async (cx) => {
-      const next = {};
+      const next = {}, ended = [...this.ended].join();
       try {
         await Promise.all(working.map(async (address) => {
           const r = await hc(["get", address, "--json"]).catch(() => null);
@@ -163,18 +169,32 @@ export default class Agents extends View {
           try { d = r?.code === 0 ? JSON.parse(r.stdout) : null; } catch {}
           const tasks = Object.values(d?.records ?? {}).filter((x) => x?.state === "working").map((x) => x.title).filter(Boolean);
           if (!monitoringOf(d?.status)) {
-            if (d?.status?.state !== "working" || d.status.msg || !tasks.length) return;
+            if (d?.status?.state !== "working" || d.status.msg || !tasks.length) { this.sawWorking(address, d); return; }
             const screen = await hc(["read", address, "--lines", "40"]).catch(() => null);
-            if (screen?.code !== 0 || !waitingOf(screen.stdout)) return;
-          }
+            if (screen?.code !== 0 || !waitingOf(screen.stdout)) { this.sawWorking(address, d); return; }
+          } else if (this.busy.delete(address)) this.setEnded(address, true);
           next[address] = tasks.join(" · ") || d.status.msg;
         }));
       } finally { this.polling = false; }
-      if (JSON.stringify(next) === JSON.stringify(this.monitoring)) return;
+      const moved = JSON.stringify(next) !== JSON.stringify(this.monitoring);
+      if (!moved && [...this.ended].join() === ended) return;
       this.monitoring = next;
-      setShared("agents.monitoring", next);
+      if (moved) setShared("agents.monitoring", next);
       cx.notify();
     });
+  }
+
+  // An agent really working: no ended turn waiting to be looked at.
+  sawWorking(address, d) {
+    if (d?.status?.state !== "working") return;
+    this.busy.add(address);
+    this.setEnded(address, false);
+  }
+
+  setEnded(address, on) {
+    if (this.ended.has(address) === on) return;
+    if (on) this.ended.add(address); else this.ended.delete(address);
+    localStorage.setItem("ended", JSON.stringify([...this.ended]));
   }
 
   // Pins live in shared `agents.pins`.
@@ -267,20 +287,23 @@ export default class Agents extends View {
 
   // An agent that finishes on screen goes from working straight to idle, and looking at a done agent makes it idle.
   // Either way it stays with Done while it's focused or the pointer is on a row of the list (one just clicked), and
-  // drops to Idle a second after both end. Any other change moves it at once.
+  // drops to Idle a second after both end. Any other change moves it at once. A turn that ended with a background
+  // shell still running is done the same way until looked at, then drops to Monitoring.
   hold(list, was, now) {
     const lingering = [];
     for (const a of list) {
       const d = this.doneAt[a.address];
-      const finished = a.status === "done" || (a.status === "idle" && was?.get(a.address) === "working");
-      if (finished || (d && a.status === "idle" && (a.focused || this.hovered))) this.doneAt[a.address] = { held: true };
-      else if (a.status !== "idle" || !d) delete this.doneAt[a.address];
+      const resting = this.resting(a);
+      const finished = a.status === "done" || (a.status === "idle" && was?.get(a.address) === "working") || (this.ended.has(a.address) && resting);
+      if (a.focused) this.setEnded(a.address, false);
+      if (finished || (d && resting && (a.focused || this.hovered))) this.doneAt[a.address] = { held: true };
+      else if (!resting || !d) delete this.doneAt[a.address];
       // The wait starts on the render that sees it let go.
       else if (d.held) { this.doneAt[a.address] = { at: now }; lingering.push(LINGER); }
       else if (now - d.at < LINGER) lingering.push(LINGER - (now - d.at));
       else delete this.doneAt[a.address];
     }
-    return lingering.length && Object.keys(this.doneAt).some((k) => list.some((a) => a.address === k && a.status === "idle")) ? Math.min(...lingering) : null;
+    return lingering.length && Object.keys(this.doneAt).some((k) => list.some((a) => a.address === k && this.resting(a))) ? Math.min(...lingering) : null;
   }
 
   // The key of each project run's title and rail. A run keeps its key while it stays in its section; a run new to a
@@ -303,11 +326,16 @@ export default class Agents extends View {
     return keys;
   }
 
+  // Idle, or working only to wait on a background task: what a finished agent can be held in Done from.
+  resting(a) {
+    return a.status === "idle" || (a.status === "working" && this.monitoring[a.address] != null);
+  }
+
   // Its state as shown: an agent held in Done counts as done.
   // A working agent that only waits on a background shell shows as monitoring.
   shownStatus(a) {
-    if (a.status === "working" && this.monitoring[a.address] != null) return "monitoring";
-    return a.status === "idle" && this.doneAt[a.address] != null ? "done" : a.status;
+    if (this.resting(a) && this.doneAt[a.address] != null) return "done";
+    return a.status === "working" && this.monitoring[a.address] != null ? "monitoring" : a.status;
   }
 
   rank(a) {
@@ -392,7 +420,7 @@ export default class Agents extends View {
     // A finished agent waiting to drop to Idle gets a render when its wait ends.
     const wait = this.hold(list, was, now);
     // The tabs, pane headers and Projects show the agents held in Done as done too.
-    const held = list.filter((a) => a.status === "idle" && this.doneAt[a.address] != null).map((a) => a.address);
+    const held = list.filter((a) => this.resting(a) && this.doneAt[a.address] != null).map((a) => a.address);
     if (JSON.stringify(held) !== JSON.stringify(shared("agents.finished") ?? [])) setShared("agents.finished", held);
     if (wait != null && !(this.lingerTick && this.lingerAt <= now + wait)) {
       this.lingerTick?.cancel();

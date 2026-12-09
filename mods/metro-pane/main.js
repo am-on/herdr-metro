@@ -144,8 +144,8 @@ export default class Pane extends View {
     const name = p.terminal ? namer()(p) : spaces().flatMap((x) => x.tabs).find((c) => c.id === p.tab)?.name || p.title;
     const pic = icon(p.program ?? MOD_PROGRAMS[p.mod], 14, t.muted);
     // An agent the agents list holds in Done shows as done, one it sees only monitoring as monitoring.
-    const st = p.status === "working" && (shared("agents.monitoring") ?? {})[p.terminal] != null ? "monitoring"
-      : p.status === "idle" && (shared("agents.finished") ?? []).includes(p.terminal) ? "done" : p.status;
+    const st = (shared("agents.finished") ?? []).includes(p.terminal) ? "done"
+      : p.status === "working" && (shared("agents.monitoring") ?? {})[p.terminal] != null ? "monitoring" : p.status;
     const pane = p.pane;
     const toolbar = p.mod === "metro-review" ? this.review(t, p) : null;
     const canMark = p.terminal && st != null && st !== "working" && st !== "blocked";

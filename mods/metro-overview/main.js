@@ -27,7 +27,7 @@ const ink = (hex) => {
 const fill = (t, color) => color.startsWith("#") ? color : (MARK[color] ?? t[color] ?? MARK.ansi6);
 
 const CHECK = "metro.check";
-const shownStatus = (a) => a.status === "idle" && (shared("agents.finished") ?? []).includes(a.address) ? "done" : a.status;
+const shownStatus = (a) => (shared("agents.finished") ?? []).includes(a.address) ? "done" : a.status;
 
 // A tab's state as a badge on its agent's logo: a 12px notch in the row's background at the logo's bottom-right
 // corner, and in it the same marks as elsewhere. Working breathes; the halo never leaves the notch.
@@ -346,7 +346,7 @@ export default class Overview extends View {
     const hasAgent = mine.some((p) => p.status != null);
     // A working tab whose working agents are all only monitoring (metro-agents' `agents.monitoring`) shows the eye.
     const busy = live.filter((a) => a.tab === c.id && a.status === "working"), monitoring = shared("agents.monitoring") ?? {};
-    const kind = c.status === "working" && busy.length && busy.every((a) => monitoring[a.address] != null) ? "monitoring"
+    const kind = c.status === "working" && busy.length && busy.every((a) => monitoring[a.address] != null) ? (done ? "done" : "monitoring")
       : c.status === "working" || c.status === "blocked" ? c.status : flagged ? "check" : done ? "done" : hasAgent ? "idle" : null;
     return { program, name, kind };
   }
