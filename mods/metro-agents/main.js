@@ -47,6 +47,16 @@ const RANK = { blocked: 4, done: 3, check: 2.5, working: 2, monitoring: 1.5, idl
 // ("1 shell still running"); it reports no message while it works itself. herdr-core has that message, agents() doesn't.
 const MONITOR_POLL = 2000;
 const monitoringOf = (st) => st?.state === "working" && /still running/i.test(st.msg ?? "");
+// A turn Claude Code holds open only to wait on a background agent reports working with no message, like real work; its
+// screen tells them apart: the last line above the prompt box reads "Waiting for 1 background agent to finish".
+const RULE = /^\s*─{20,}\s*$/;
+const waitingOf = (screen) => {
+  const lines = screen.split("\n");
+  const rules = lines.flatMap((l, i) => (RULE.test(l) ? [i] : []));
+  if (rules.length < 2) return false;
+  const above = lines.slice(0, rules[rules.length - 2]).findLast((l) => l.trim());
+  return /Waiting for \d+ background/i.test(above ?? "");
+};
 // "Check again": an agent the person marked to come back to, a label on its terminal until the agent works again (metro-tabs clears it).
 const CHECK = "metro.check";
 const setCheck = (address, on) => hc(["label", address, `${CHECK}=${on ? "1" : ""}`]);
@@ -151,8 +161,12 @@ export default class Agents extends View {
           const r = await hc(["get", address, "--json"]).catch(() => null);
           let d = null;
           try { d = r?.code === 0 ? JSON.parse(r.stdout) : null; } catch {}
-          if (!monitoringOf(d?.status)) return;
-          const tasks = Object.values(d.records ?? {}).filter((x) => x?.state === "working").map((x) => x.title).filter(Boolean);
+          const tasks = Object.values(d?.records ?? {}).filter((x) => x?.state === "working").map((x) => x.title).filter(Boolean);
+          if (!monitoringOf(d?.status)) {
+            if (d?.status?.state !== "working" || d.status.msg || !tasks.length) return;
+            const screen = await hc(["read", address, "--lines", "40"]).catch(() => null);
+            if (screen?.code !== 0 || !waitingOf(screen.stdout)) return;
+          }
           next[address] = tasks.join(" · ") || d.status.msg;
         }));
       } finally { this.polling = false; }
