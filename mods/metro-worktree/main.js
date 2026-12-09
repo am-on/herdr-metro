@@ -84,6 +84,17 @@ async function fetchOrigin(repo, on) {
   if (r.code !== 0) throw new Error((r.stderr || "git fetch failed.").trim().split("\n")[0]);
 }
 
+// Origin's default branch, asked of origin, as a checkout's origin/HEAD never follows a rename; the local one offline;
+// "" when the repo has no origin, null when origin can't say.
+async function defaultBranch(repo, on) {
+  if (!(await git(repo.main, ["remote", "get-url", "origin"], on)).ok) return "";
+  const r = await exec("env", ["GIT_TERMINAL_PROMPT=0", "GIT_SSH_COMMAND=ssh -o BatchMode=yes -o ConnectTimeout=5", "git", ...overHttps(on), "ls-remote", "--symref", "origin", "HEAD"], { cwd: repo.main, on });
+  const m = /^ref: refs\/heads\/(\S+)\s+HEAD/m.exec(r.stdout ?? "");
+  if (m) return m[1];
+  const head = await git(repo.main, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], on);
+  return head.ok ? head.out.replace(/^origin\//, "") : null;
+}
+
 // The space showing a checkout: its first terminal is in it (the deepest checkout wins).
 function spaceOf(path, all, on) {
   const inside = (p, dir) => p === dir || p.startsWith(dir + "/");
@@ -196,7 +207,6 @@ export default class Worktree extends View {
         }
         if (repo && (this.opening || this.picking)) this.list = await checkouts(repo, this.on);
         if (repo && this.picking) {
-          this.head = (await git(repo.top, ["branch", "--show-current"], this.on)).out || "HEAD";
           this.branches = await branches(repo, this.on);
           this.loadRemote(repo, cx);
         }
@@ -240,6 +250,10 @@ export default class Worktree extends View {
       try { prs = await pulls(repo, this.on); }
       catch { this.prError = "couldn't load them. Is gh installed and signed in (gh auth status)?"; }
       this.keep(() => { this.prs = prs; });
+      cx.notify();
+    });
+    cx.spawn(async (cx) => {
+      this.base = await defaultBranch(repo, this.on);
       cx.notify();
     });
     cx.spawn(async (cx) => {
@@ -311,9 +325,20 @@ export default class Worktree extends View {
     // A branch only on origin (a teammate's PR) is fetched and checked out tracking it.
     if (!exists) await git(this.repo.main, [...overHttps(this.on), "fetch", "--quiet", "origin", `refs/heads/${branch}:refs/remotes/origin/${branch}`], this.on);
     const remote = !exists && await has(`refs/remotes/origin/${branch}`);
-    const add = exists ? ["worktree", "add", path, branch]
+    let add = exists ? ["worktree", "add", path, branch]
       : remote ? ["worktree", "add", "--track", "-b", branch, path, `origin/${branch}`]
-      : ["worktree", "add", "-b", branch, path, "HEAD"];
+      : null;
+    // A new branch starts from origin's default branch as it is now, not tracking it; a repo without origin, from here.
+    if (!add) {
+      const base = this.base ?? await defaultBranch(this.repo, this.on);
+      if (base) {
+        const f = await git(this.repo.main, [...overHttps(this.on), "fetch", "--quiet", "--no-tags", "origin", `+refs/heads/${base}:refs/remotes/origin/${base}`], this.on);
+        if (!f.ok) return `Couldn't fetch ${base} from origin: ${String(f.err || "git gave no reason").split("\n")[0].replace(/^(fatal|error): /i, "")}. Check your connection, then try again.`;
+      } else if (base === null) {
+        return "Couldn't tell origin's default branch. Check your connection, then try again.";
+      }
+      add = ["worktree", "add", "--no-track", "-b", branch, path, base ? `origin/${base}` : "HEAD"];
+    }
     const r = await git(this.repo.top, add, this.on);
     if (!r.ok) return `Couldn't make a folder for ${branch}: ${String(r.err || "git gave no reason").split("\n")[0].replace(/^(fatal|error): /i, "")}.`;
     const p = props();
@@ -501,7 +526,7 @@ export default class Worktree extends View {
           .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(pr ? pr.title : item.branch))
           .when(Boolean(pr?.isDraft), (el) => el.child(tag("draft", t.dim)))
           .child(there ? tag("open", t.accent) : tag(item.at > 0 ? ago(item.at) : "", t.dim));
-      const second = item.kind === "create" ? `a new branch from ${this.head}`
+      const second = item.kind === "create" ? `a new branch from ${this.base === "" ? "here" : this.base ? `origin/${this.base}` : "origin's default branch"}`
         : pr ? `${pr.isCrossRepository ? `${item.branch} (from a fork)` : pr.headRefName} · ${pr.author?.login ?? ""}`
         : there ? tilde(there.path, this.userHome ?? "")
         : item.local && item.remote ? "here and on origin" : item.local ? "here only" : "on origin";
@@ -587,7 +612,7 @@ export default class Worktree extends View {
         ? "…"
         : r === null
           ? `${this.folder ? tilde(this.folder, this.userHome) : "This folder"} is not in a git repository.`
-          : `A new space on a checkout in ${tilde(ROOT(this.userHome), this.userHome)}/${r.name}/. A branch that exists here or on origin is checked out; a new one starts from here.`;
+          : `A new space on a checkout in ${tilde(ROOT(this.userHome), this.userHome)}/${r.name}/. A branch that exists here or on origin is checked out; a new one starts from origin's default branch, fetched first.`;
     const blocked = !r;
     return this.card(t, 480, null, this.heading(t, "git-branch", title))
       .child(div().text_color(t.muted).child(detail))
