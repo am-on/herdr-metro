@@ -110,18 +110,45 @@ export default class Usage extends View {
   init(_props, cx) {
     this.data = { claude: null, codex: null };
     this.refresh(cx);
+    if (props()?.detail !== "codex") {
+      cx.timer.every(2000, (cx) => this.refreshClaude(cx));
+    }
     cx.timer.every(30000, (cx) => this.refresh(cx));
   }
 
-  refresh(cx) {
+  refreshClaude(cx) {
+    if (this.readingClaude) return;
+    this.readingClaude = true;
     cx.spawn(async (cx) => {
       try {
         const text = await readTextFile(CLAUDE_FILE());
         const saved = text ? JSON.parse(text) : null;
         // Older saves hold the limits alone, without when they were written.
         const limits = saved?.limits ?? saved;
-        this.data.claude = limits ? { windows: claudeWindows(limits), at: saved?.at ? saved.at * 1000 : null } : { missing: true };
-      } catch { this.data.claude = { missing: true }; }
+        const next = limits ? { windows: claudeWindows(limits), at: saved?.at ? saved.at * 1000 : null } : { missing: true };
+        if (JSON.stringify(next) !== JSON.stringify(this.data.claude)) {
+          this.data.claude = next;
+          cx.notify();
+        }
+      } catch {
+        if (!this.data.claude) {
+          this.data.claude = { missing: true };
+          cx.notify();
+        }
+      } finally {
+        this.readingClaude = false;
+      }
+    });
+  }
+
+  refresh(cx) {
+    const detail = props()?.detail;
+    if (detail !== "codex") this.refreshClaude(cx);
+    if (detail === "claude") {
+      cx.notify();
+      return;
+    }
+    cx.spawn(async (cx) => {
       try {
         const r = await exec("sh", ["-c", CODEX_LATEST]);
         const line = r.stdout.trim();
