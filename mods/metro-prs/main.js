@@ -65,6 +65,8 @@ const ago = (iso) => {
 };
 const clock = (ms) => { const d = new Date(ms); return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; };
 const or = (list) => list.length <= 1 ? list.join("") : `${list.slice(0, -1).join(", ")} or ${list.at(-1)}`;
+// Said after the gh commands a task names: an agent whose gh is logged out reaches GitHub through its passlet skill.
+const VIA_PASSLET = "run through the passlet skill if you have it";
 const thousands = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 // The UI font has one weight, so bold text takes the system font.
 const bold = (el) => el.font_family(".SystemUIFont").font_weight(600);
@@ -213,7 +215,7 @@ export default class Prs extends View {
     const failing = (d.checks ?? []).filter((c) => FAILED.includes(c.state));
     const runs = [...new Set(failing.map((c) => /\/actions\/runs\/(\d+)/.exec(c.url ?? "")?.[1]).filter(Boolean))];
     const read = [`\`gh pr checks ${pr.number} --repo ${pr.repo}\``, ...runs.map((r) => `\`gh run view ${r} --log-failed --repo ${pr.repo}\``)];
-    return `Checks failed on pull request #${pr.number}, ${pr.url}: ${failing.map((c) => c.name).join(", ") || "see the checks"}. Read why with ${or(read)}, fix the cause on this branch, and tell me what you changed.`;
+    return `Checks failed on pull request #${pr.number}, ${pr.url}: ${failing.map((c) => c.name).join(", ") || "see the checks"}. Read why with ${or(read)}, ${VIA_PASSLET}, fix the cause on this branch, and tell me what you changed.`;
   }
 
   // What Claude is told about requested changes: each such review with its comments on files, and how to read the rest.
@@ -224,7 +226,7 @@ export default class Prs extends View {
     const parts = reviews.map((e) => [`### ${e.login}`, e.body || "(no summary)",
       ...e.inline.map((c) => `${c.path}${c.line ? `:${c.line}` : ""}\n${c.body}`),
       ...(e.more ? [`and ${e.more} more comments on files`] : [])].join("\n\n"));
-    return `${or([...asking])} requested changes on pull request #${pr.number}, ${pr.url}. Where a comment asks a question, answer it and change nothing; change code only where a comment asks for a change. For everything said, read \`gh pr view ${pr.number} --repo ${pr.repo} --comments\` and \`gh api repos/${pr.repo}/pulls/${pr.number}/comments\`, then tell me what you changed.${parts.length ? `\n\n${parts.join("\n\n")}` : ""}`;
+    return `${or([...asking])} requested changes on pull request #${pr.number}, ${pr.url}. Where a comment asks a question, answer it and change nothing; change code only where a comment asks for a change. For everything said, read \`gh pr view ${pr.number} --repo ${pr.repo} --comments\` and \`gh api repos/${pr.repo}/pulls/${pr.number}/comments\`, ${VIA_PASSLET}, then tell me what you changed.${parts.length ? `\n\n${parts.join("\n\n")}` : ""}`;
   }
 
   // A plain pill button with Claude's logo that hands something to Claude; it says Sending… while it does, at its width.
@@ -240,7 +242,7 @@ export default class Prs extends View {
 
   // Claude Code's first message when it's started on an issue.
   task(issue) {
-    return `Work on ${issue.url}: "${issue.title}". Read it and its comments with \`gh issue view ${issue.number} --repo ${issue.repo} --comments\`, then tell me your plan before changing code.`;
+    return `Work on ${issue.url}: "${issue.title}". Read it and its comments with \`gh issue view ${issue.number} --repo ${issue.repo} --comments\`, ${VIA_PASSLET}, then tell me your plan before changing code.`;
   }
 
   // Assign me and Move to In Progress: each changes the issue on GitHub, then the list at once. What failed stays in
